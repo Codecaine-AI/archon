@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 
 const REPO_ROOT = resolve(import.meta.dir, '..');
 const SOURCE_FILE = /\.(?:[cm]?ts|[cm]?js|tsx)$/;

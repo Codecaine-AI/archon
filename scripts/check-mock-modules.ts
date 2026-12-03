@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve, sep } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import { gitOutput } from './check-test-cleanup-drift';
 
 /**

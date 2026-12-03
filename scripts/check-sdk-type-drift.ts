@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import { gitOutput } from './check-test-cleanup-drift';
 import { CONFORMANCE, SDK_TYPE_EXCEPTIONS, type SdkTypeException } from './sdk-type-exceptions';
 

@@ -424,15 +424,13 @@ describe('isolationCompleteCommand', () => {
   });
 
   it.each([false, true])('refuses ambiguous branches even with force=%s', async force => {
-    mockListActive.mockResolvedValueOnce([
-      mockEnv,
-      {
-        ...mockEnv,
-        id: 'other-env',
-        codebase_id: 'other-codebase',
-        codebase_default_cwd: '/other/repo',
-      },
-    ]);
+    const otherEnv: ActiveEnvironment = {
+      ...mockEnv,
+      id: 'other-env',
+      codebase_id: 'other-codebase',
+      codebase_default_cwd: '/other/repo',
+    };
+    mockListActive.mockResolvedValueOnce([mockEnv, otherEnv]);
 
     await expect(isolationCompleteCommand(['feature-branch'], { force })).rejects.toThrow(
       'Failed to complete'

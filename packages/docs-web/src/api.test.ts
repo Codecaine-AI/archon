@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { createMarkdownProcessor, type RemarkPlugin } from '@astrojs/markdown-remark';
 import { readFileSync } from 'node:fs';
-import ts from 'typescript';
+import ts from 'typescript-5';
 
 const generated = ts.createSourceFile(
   'api.generated.d.ts',

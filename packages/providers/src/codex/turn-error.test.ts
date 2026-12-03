@@ -1,7 +1,7 @@
 import { describe, test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import type { RateLimitSnapshot } from './protocol/v2/RateLimitSnapshot';
 import type { ProviderFailureClass } from '@archon/provider-contract';
 import { CLASS_BY_VARIANT, classifyTurnError, failureClassOfStop } from './turn-error';

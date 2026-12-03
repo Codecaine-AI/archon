@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import { SDK_TYPE_EXCEPTIONS } from './sdk-type-exceptions';
 
 const ROOT = resolve(import.meta.dir, '..');
