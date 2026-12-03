@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import { BASELINE_PATH, baselineEntries, parseBaseline } from './check-mock-modules';
 
 /**

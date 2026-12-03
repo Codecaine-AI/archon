@@ -1,3 +1,7 @@
 {
-  "extends": "astro/tsconfigs/strict"
+  "extends": "astro/tsconfigs/strict",
+  "compilerOptions": {
+    // TypeScript 7 loads no @types package unless `types` names it. The tests import `bun:test`.
+    "types": ["bun-types"]
+  }
 }

@@ -11,6 +11,8 @@ const GENERATOR_PATH = resolve(
   import.meta.dir,
   '../../../web/node_modules/openapi-typescript/bin/cli.js'
 );
+// Gives the child the TypeScript 5 compiler API: see the file.
+const COMPILER_PRELOAD_PATH = resolve(import.meta.dir, 'openapi-typescript-compiler.ts');
 
 /**
  * Upper bound on the openapi-typescript child. The measured cost of this child is
@@ -44,11 +46,14 @@ export async function runOpenApiGenerator(
   try {
     const schemaPath = join(stagingDir, 'openapi.json');
     await writeFile(schemaPath, schemaJson);
-    const generator = Bun.spawn([process.execPath, GENERATOR_PATH], {
-      stdin: Bun.file(schemaPath),
-      stdout: 'pipe',
-      stderr: 'inherit',
-    });
+    const generator = Bun.spawn(
+      [process.execPath, '--preload', COMPILER_PRELOAD_PATH, GENERATOR_PATH],
+      {
+        stdin: Bun.file(schemaPath),
+        stdout: 'pipe',
+        stderr: 'inherit',
+      }
+    );
     // A parent-owned timer rather than Bun's `timeout:` option, for the same
     // reason as the extractor in `archon serve`: the option reports only through
     // `signalCode`, which is the platform's account of how the child died and

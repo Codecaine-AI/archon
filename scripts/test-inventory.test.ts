@@ -5,7 +5,7 @@
 import { describe, test } from 'bun:test';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import ts from 'typescript';
+import ts from 'typescript-5';
 import { resolvePackageTestGroups } from './package-test-groups';
 import { ROOT_TEST_PLAN } from './repo-tests';
 
