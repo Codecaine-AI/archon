@@ -117,6 +117,7 @@ export function registerApiRoutes(
   registerRunCleanupRoutes(app, operations);
   registerWorkflowRunReadRoutes(app);
   registerTriggerBindingsRoute(app, {
+    listProjects: codebaseDb.listCodebaseClaims,
     store: createWorkflowStore(),
     bindingsDir: () => defaultTriggerBindingsDir(),
   });

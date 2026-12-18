@@ -55,3 +55,22 @@ export const triggerBindingsResponseSchema = z
   .openapi('TriggerBindingsResponse');
 
 export type TriggerBindingsResponse = z.infer<typeof triggerBindingsResponseSchema>;
+
+export const workflowIndexSchema = z
+  .object({
+    timeZone: triggerBindingsResponseSchema.shape.timeZone,
+    generatedAt: z.string(),
+    workflows: z.array(
+      z.object({
+        project: z.string(),
+        workflowName: z.string(),
+        path: z.string(),
+        bindings: z.array(validTriggerBindingSchema),
+      })
+    ),
+    orphans: z.array(triggerBindingSchema),
+    errors: z.array(z.object({ project: z.string(), error: z.string() })),
+  })
+  .openapi('WorkflowIndex');
+
+export type WorkflowIndex = z.infer<typeof workflowIndexSchema>;

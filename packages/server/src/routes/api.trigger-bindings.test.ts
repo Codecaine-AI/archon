@@ -14,6 +14,7 @@ import type { IWorkflowStore } from '@archon/workflows/store';
 import { registerTriggerBindingsRoute } from './api.trigger-bindings';
 import {
   triggerBindingsResponseSchema,
+  workflowIndexSchema,
   type TriggerBindingsResponse,
 } from './schemas/trigger-bindings.schemas';
 
@@ -91,7 +92,10 @@ interface Fixture {
   lastRuns?: Record<string, Run>;
 }
 
-async function listScheduledJobs(fixture: Fixture): Promise<TriggerBindingsResponse> {
+async function fixtureApp(
+  fixture: Fixture,
+  projects: { name: string; default_cwd: string }[] = []
+): Promise<OpenAPIHono> {
   const root = tempRoot(await mkdtemp(join(tmpdir(), 'archon-trigger-bindings-route-')));
   const bindingsDir = join(root, 'triggers');
   const launchAgentsDirectory = join(root, 'LaunchAgents');
@@ -129,10 +133,16 @@ async function listScheduledJobs(fixture: Fixture): Promise<TriggerBindingsRespo
   const app = new OpenAPIHono();
   registerTriggerBindingsRoute(app, {
     store,
+    listProjects: async () => projects,
     bindingsDir: () => bindingsDir,
     nativeSchedule: { platform: 'darwin', launchAgentsDirectory },
     now: () => NOW,
   });
+  return app;
+}
+
+async function listScheduledJobs(fixture: Fixture): Promise<TriggerBindingsResponse> {
+  const app = await fixtureApp(fixture);
   const response = await app.request('/api/trigger-bindings');
   expect(response.status).toBe(200);
   return triggerBindingsResponseSchema.parse(await response.json());
@@ -252,4 +262,51 @@ describe('GET /api/trigger-bindings', () => {
     expect(response.bindings[0]).toHaveProperty('reason', expect.stringContaining('differs'));
     expect(JSON.stringify(response)).not.toContain(secret);
   });
+});
+
+test('GET /api/workflow-index joins by declared name and keeps unbound workflows, orphans and missing projects', async () => {
+  const root = tempRoot(await mkdtemp(join(tmpdir(), 'archon-index-')));
+  const dir = join(root, '.archon/workflows/team');
+  await mkdir(dir, { recursive: true });
+  for (const [file, name] of [
+    ['digest.yml', 'nightly-workflow'],
+    ['manual.yaml', 'on-demand'],
+  ]) {
+    await writeFile(
+      join(dir, file),
+      `name: ${name}\ndescription: Example\nnodes:\n  - id: check\n    bash: echo ok\n`
+    );
+  }
+  const app = await fixtureApp(
+    {
+      bindings: [
+        { id: 'nightly', schedule: DAILY, installed: true },
+        { id: 'gone', schedule: DAILY, installed: false },
+      ],
+    },
+    [
+      { name: 'Missing', default_cwd: join(root, 'missing') },
+      { name: 'Reports', default_cwd: root },
+    ]
+  );
+  const response = await app.request('/api/workflow-index');
+  expect(response.status).toBe(200);
+  const index = workflowIndexSchema.parse(await response.json());
+  expect(index.workflows).toHaveLength(2);
+  expect(index.workflows.find(row => row.workflowName === 'nightly-workflow')).toMatchObject({
+    project: 'Reports',
+    path: join('.archon/workflows/team', 'digest.yml'),
+    bindings: [
+      {
+        bindingId: 'nightly',
+        scheduleInstalled: true,
+        nextFireAt: new Date(2026, 10, 18, 4).toISOString(),
+      },
+    ],
+  });
+  expect(index.workflows.find(row => row.workflowName === 'on-demand')?.bindings).toEqual([]);
+  expect(index.orphans).toMatchObject([{ bindingId: 'gone' }]);
+  expect(index.errors).toMatchObject([
+    { project: 'Missing', error: expect.stringContaining('missing') },
+  ]);
 });

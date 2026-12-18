@@ -4,7 +4,7 @@ import { ensureUtc } from '../lib/format';
 export type ScheduledJob = components['schemas']['TriggerBinding'];
 export type ValidScheduledJob = Extract<ScheduledJob, { status: 'valid' }>;
 export type TimerSchedule = components['schemas']['TimerSchedule'];
-export type ScheduledJobsList = components['schemas']['TriggerBindingsResponse'];
+export type ScheduledJobsList = components['schemas']['WorkflowIndex'];
 
 /**
  * The state pill of one job:

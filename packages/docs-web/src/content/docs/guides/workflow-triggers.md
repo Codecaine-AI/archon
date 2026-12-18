@@ -197,9 +197,9 @@ For plain schedules, use the trigger workflow to read the current source state w
 
 ## See scheduled jobs in the console
 
-The console page `/console/schedules` lists every binding file of the install. Open it with **Scheduled jobs** under **All projects** in the left rail. The page reads the bindings folder that `archon mcp serve` reads by default, `ARCHON_TRIGGER_BINDINGS_DIR` or `<ARCHON_HOME>/triggers`. It is read-only, so you fire, change, and remove a binding with the CLI or the MCP tools.
+The console page `/console/schedules` lists registered projects’ workflows and every timer binding file. Each workflow shows its project, name and repo-relative path. A workflow with no matching binding shows **No schedule**. If several projects declare the same workflow name, each shows all bindings for that name. A missing or unreadable project gets an error row. Open it with **Scheduled jobs** under **All projects** in the left rail. The page reads the bindings folder that `archon mcp serve` reads by default, `ARCHON_TRIGGER_BINDINGS_DIR` or `<ARCHON_HOME>/triggers`. It is read-only, so you fire, change, and remove a binding with the CLI or the MCP tools.
 
-The row of a valid binding shows the binding ID, the workflow and launch folder, the schedule in words, the last run, the next run, and a state. The row of an invalid file shows the file name and the reason. The last run is the newest run whose metadata names the binding. Select a valid row to open the runs page, searched for the binding's workflow name. The page refreshes every 60 seconds, on window focus, and when a run changes.
+The row of a valid binding shows the binding ID, the workflow, the schedule in words, the last run, the next run, and a state. Hover over the binding ID to see its launch folder. A binding with no matching workflow appears as **Unmatched binding**. The row of an invalid file shows the file name and the reason. The last run is the newest run whose metadata names the binding. Select a valid row to open the runs page, searched for the binding's workflow name. The page refreshes every 60 seconds, on window focus, and when a run changes.
 
 | State | Means |
 | --- | --- |
