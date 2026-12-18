@@ -3288,6 +3288,51 @@ export interface paths {
     patch?: never;
     trace?: never;
   };
+  '/api/workflow-index': {
+    parameters: {
+      query?: never;
+      header?: never;
+      path?: never;
+      cookie?: never;
+    };
+    /** List registered project workflows, their timer bindings and unmatched files */
+    get: {
+      parameters: {
+        query?: never;
+        header?: never;
+        path?: never;
+        cookie?: never;
+      };
+      requestBody?: never;
+      responses: {
+        /** @description OK */
+        200: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['WorkflowIndex'];
+          };
+        };
+        /** @description Server error */
+        500: {
+          headers: {
+            [name: string]: unknown;
+          };
+          content: {
+            'application/json': components['schemas']['Error'];
+          };
+        };
+      };
+    };
+    put?: never;
+    post?: never;
+    delete?: never;
+    options?: never;
+    head?: never;
+    patch?: never;
+    trace?: never;
+  };
   '/api/trigger-bindings': {
     parameters: {
       query?: never;
@@ -7976,14 +8021,15 @@ export interface components {
       runId: string;
       stepName: string;
     };
-    TriggerBindingsResponse: {
+    WorkflowIndex: {
       /** @description The server's IANA time zone. */
       timeZone: string;
       generatedAt: string;
-      bindings: components['schemas']['TriggerBinding'][];
-    };
-    TriggerBinding:
-      | {
+      workflows: {
+        project: string;
+        workflowName: string;
+        path: string;
+        bindings: {
           file: string;
           /** @enum {string} */
           status: 'valid';
@@ -7999,13 +8045,14 @@ export interface components {
           lastRun: components['schemas']['TriggerBindingLastRun'];
           /** @description The next fire time, computed from the schedule in the server's local time zone. For a calendar binding it is exact. For an interval binding it is an estimate: the start of the last run plus whole intervals, while launchd counts from the load of the job. Null when no schedule is installed, or for an interval binding with no run to count from. */
           nextFireAt: string | null;
-        }
-      | {
-          file: string;
-          /** @enum {string} */
-          status: 'invalid';
-          reason: string;
-        };
+        }[];
+      }[];
+      orphans: components['schemas']['TriggerBinding'][];
+      errors: {
+        project: string;
+        error: string;
+      }[];
+    };
     TimerSchedule:
       | {
           intervalSeconds: number;
@@ -8030,6 +8077,36 @@ export interface components {
     } | null;
     /** @enum {string} */
     WorkflowRunStatus: 'pending' | 'running' | 'completed' | 'failed' | 'cancelled' | 'paused';
+    TriggerBinding:
+      | {
+          file: string;
+          /** @enum {string} */
+          status: 'valid';
+          bindingId: string;
+          workflowName: string;
+          /** @description The launch folder (binding.launch.cwd). */
+          cwd: string;
+          hostId: string;
+          schedule: components['schemas']['TimerSchedule'];
+          /** @description Whether the binding's LaunchAgent plist exists; null when this host cannot tell (see scheduleError). */
+          scheduleInstalled: boolean | null;
+          scheduleError?: string;
+          lastRun: components['schemas']['TriggerBindingLastRun'];
+          /** @description The next fire time, computed from the schedule in the server's local time zone. For a calendar binding it is exact. For an interval binding it is an estimate: the start of the last run plus whole intervals, while launchd counts from the load of the job. Null when no schedule is installed, or for an interval binding with no run to count from. */
+          nextFireAt: string | null;
+        }
+      | {
+          file: string;
+          /** @enum {string} */
+          status: 'invalid';
+          reason: string;
+        };
+    TriggerBindingsResponse: {
+      /** @description The server's IANA time zone. */
+      timeZone: string;
+      generatedAt: string;
+      bindings: components['schemas']['TriggerBinding'][];
+    };
     MetricsReport: {
       window: {
         since: string;

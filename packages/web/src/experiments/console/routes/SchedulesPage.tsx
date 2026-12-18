@@ -117,7 +117,47 @@ function Cell({ label, children }: { label: string; children: ReactElement }): R
   );
 }
 
-function ValidJobRow({ job }: { job: ValidScheduledJob }): ReactElement {
+type Workflow = ScheduledJobsList['workflows'][number];
+
+function WorkflowTitle({ workflow }: { workflow: Workflow }): ReactElement {
+  return (
+    <span className="flex min-w-0 flex-col gap-0.5 [overflow-wrap:anywhere]">
+      <span className="text-[12px] text-text-secondary">{workflow.project}</span>
+      <span className="font-mono text-[13px] font-bold text-text-primary">
+        {workflow.workflowName}
+      </span>
+      <span className="font-mono text-[11px] text-text-tertiary">{workflow.path}</span>
+    </span>
+  );
+}
+
+function WorkflowRows({ workflow }: { workflow: Workflow }): ReactElement {
+  if (workflow.bindings.length > 0) {
+    return (
+      <>
+        {workflow.bindings.map(job => (
+          <ValidJobRow key={job.file} job={job} workflow={workflow} />
+        ))}
+      </>
+    );
+  }
+  return (
+    <div
+      className={`flex flex-col gap-3 border-b border-border/40 px-[18px] py-[13px] last:border-b-0 ${ROW_GRID}`}
+    >
+      <WorkflowTitle workflow={workflow} />
+      <span className="text-[12.5px] text-text-tertiary">No schedule</span>
+    </div>
+  );
+}
+
+function ValidJobRow({
+  job,
+  workflow,
+}: {
+  job: ValidScheduledJob;
+  workflow?: Workflow;
+}): ReactElement {
   const navigate = useNavigate();
   const state = scheduledJobState(job);
   // The runs page filters on its search text; the workflow name narrows it to this job.
@@ -140,11 +180,16 @@ function ValidJobRow({ job }: { job: ValidScheduledJob }): ReactElement {
       className={`flex cursor-pointer flex-col gap-3 border-b border-border/40 px-[18px] py-[13px] transition-colors last:border-b-0 hover:bg-surface-hover ${ROW_GRID}`}
     >
       <span className="flex min-w-0 flex-col gap-0.5">
-        <span className="truncate font-mono text-[13px] font-bold text-text-primary">
-          {job.bindingId}
-        </span>
+        {workflow ? (
+          <WorkflowTitle workflow={workflow} />
+        ) : (
+          <span className="font-mono text-[13px] font-bold text-text-primary [overflow-wrap:anywhere]">
+            {job.workflowName} · {job.cwd}
+          </span>
+        )}
         <span className="truncate text-[12px] text-text-tertiary" title={job.cwd}>
-          {job.workflowName} · {job.cwd}
+          {job.bindingId}
+          {workflow ? '' : ' · Unmatched binding'}
         </span>
       </span>
       <Cell label="Schedule">
@@ -193,7 +238,7 @@ function ColumnHeaders(): ReactElement {
       aria-hidden
       className={`hidden border-b border-border px-[18px] py-2.5 ${ROW_GRID} md:grid`}
     >
-      <span className={label}>Job</span>
+      <span className={label}>Project / workflow</span>
       <span className={label}>Schedule</span>
       <span className={label}>Last run</span>
       <span className={label}>Next run</span>
@@ -216,11 +261,11 @@ export function ScheduledJobsBody({
     return <EmptyState title="Could not load scheduled jobs." hint={error.message} />;
   }
   if (loading || data === undefined) return <EmptyState title="Loading…" />;
-  if (data.bindings.length === 0) {
+  if (data.workflows.length === 0 && data.orphans.length === 0 && data.errors.length === 0) {
     return (
       <EmptyState
-        title="No scheduled jobs yet."
-        hint="A job is a binding file in the bindings folder. Install its schedule with archon trigger schedule install."
+        title="No workflows or bindings yet."
+        hint="Add a workflow to a registered project."
       />
     );
   }
@@ -234,7 +279,21 @@ export function ScheduledJobsBody({
       </p>
       <div className="flex flex-col overflow-hidden rounded-[12px] border border-border bg-surface">
         <ColumnHeaders />
-        {data.bindings.map(job =>
+        {data.workflows.map(workflow => (
+          <WorkflowRows
+            key={JSON.stringify([workflow.project, workflow.path])}
+            workflow={workflow}
+          />
+        ))}
+        {data.errors.map(row => (
+          <p
+            key={row.project}
+            className="border-b border-border/40 px-[18px] py-[13px] text-sm text-error"
+          >
+            {row.project} · {row.error}
+          </p>
+        ))}
+        {data.orphans.map(job =>
           job.status === 'valid' ? (
             <ValidJobRow key={job.file} job={job} />
           ) : (
@@ -246,7 +305,7 @@ export function ScheduledJobsBody({
   );
 }
 
-/** `/console/schedules`: every scheduled job of the install. Read-only. */
+/** `/console/schedules`: project workflows and timer bindings. Read-only. */
 export function SchedulesPage(): ReactElement {
   const { data, error, loading } = useEntity<ScheduledJobsList>(
     K.scheduledJobs,
@@ -271,8 +330,7 @@ export function SchedulesPage(): ReactElement {
       <header className="flex flex-col gap-1 border-b border-border px-6 py-4">
         <h1 className="truncate text-base font-medium text-text-primary">Scheduled jobs</h1>
         <p className="text-xs text-text-tertiary">
-          Every timer binding of this install, with its last and next run. Select a job to see its
-          runs.
+          All project workflows and timer bindings. Select a binding to see its runs.
         </p>
       </header>
       <div className="flex-1 overflow-y-auto px-4 pb-[30px] pt-[22px] md:px-[30px]">

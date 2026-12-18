@@ -37,10 +37,12 @@ function renderPage(list: ScheduledJobsList): string {
   );
 }
 
-const list = (bindings: ScheduledJobsList['bindings']): ScheduledJobsList => ({
+const list = (bindings: ScheduledJobsList['orphans']): ScheduledJobsList => ({
   timeZone: 'America/New_York',
   generatedAt: '2026-11-18T08:00:00.000Z',
-  bindings,
+  orphans: bindings,
+  workflows: [],
+  errors: [],
 });
 
 describe('SchedulesPage', () => {
@@ -53,6 +55,35 @@ describe('SchedulesPage', () => {
     expect(html).toContain('data-job-state="scheduled"');
     expect(html).toContain('Never ran');
     expect(html).toContain('America/New_York');
+  });
+
+  test('shows scheduled and unscheduled project workflows together', () => {
+    const html = renderPage({
+      ...list([]),
+      workflows: [
+        {
+          project: 'Reports',
+          workflowName: 'nightly-digest',
+          path: '.archon/workflows/digest.yaml',
+          bindings: [job({})],
+        },
+        {
+          project: 'Tools',
+          workflowName: 'manual',
+          path: '.archon/workflows/tools/manual.yml',
+          bindings: [],
+        },
+      ],
+    });
+    expect(html).toContain('Reports');
+    expect(html).toContain('nightly-digest');
+    expect(html).toContain('.archon/workflows/digest.yaml');
+    expect(html).toContain('Daily 04:00');
+    expect(html).toContain('Open the runs of nightly');
+    expect(html).toContain('Tools');
+    expect(html).toContain('>manual<');
+    expect(html).toContain('.archon/workflows/tools/manual.yml');
+    expect(html).toContain('No schedule');
   });
 
   test('each schedule shape reads in plain words', () => {
@@ -121,8 +152,8 @@ describe('SchedulesPage', () => {
     expect(html).toContain('The binding file is a symbolic link.');
   });
 
-  test('an install with no bindings shows the empty state', () => {
-    expect(renderPage(list([]))).toContain('No scheduled jobs yet.');
+  test('an install with no workflows or bindings shows the empty state', () => {
+    expect(renderPage(list([]))).toContain('No workflows or bindings yet.');
   });
 });
 

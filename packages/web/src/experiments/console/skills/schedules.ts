@@ -1,7 +1,7 @@
 import { requestJson } from '../lib/http';
 import type { ScheduledJobsList } from '../primitives/schedule';
 
-/** Every scheduled job (timer binding) of the install, with its last and next run. */
+/** Project workflows and any unmatched timer bindings. */
 export async function listScheduledJobs(): Promise<ScheduledJobsList> {
-  return await requestJson('/api/trigger-bindings', 'get');
+  return await requestJson('/api/workflow-index', 'get');
 }
