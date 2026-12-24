@@ -233,8 +233,8 @@ export function replaceEmDashes(text: string): EmDashResult {
 
   // Each edit replaces text[start, end). A paren-tail adds an empty-range edit that closes it.
   const edits: { start: number; end: number; text: string }[] = [];
-  let openPair: string | null = null;
-  let condition = false;
+  /** Each open pair by its group, with whether a condition opens its sentence. */
+  const openPairs = new Map<string, boolean>();
   for (const dash of dashes) {
     const after = masked.slice(dash.end);
     const atEnd = after === '' || /^[.,;:!?)\]]/.test(after);
@@ -242,16 +242,14 @@ export function replaceEmDashes(text: string): EmDashResult {
     if (isTerm(dash)) {
       counts.term += 1;
       replacement = ': ';
-    } else if (size.get(dash.group) === 2 && openPair === dash.group) {
+    } else if (size.get(dash.group) === 2 && openPairs.has(dash.group)) {
       counts.pair += 1;
-      replacement = atEnd ? ')' : condition ? '), ' : ') ';
-      openPair = null;
+      replacement = atEnd ? ')' : openPairs.get(dash.group) ? '), ' : ') ';
     } else if (size.get(dash.group) === 2) {
       counts.pair += 1;
       replacement = ' (';
-      openPair = dash.group;
       const from = dash.sentence === 0 ? 0 : ends[dash.sentence - 1] + 1;
-      condition = CONDITION_WORDS.test(masked.slice(from, dash.start));
+      openPairs.set(dash.group, CONDITION_WORDS.test(masked.slice(from, dash.start)));
     } else if (COMMA_WORDS.has(after.match(/^[a-z.]+?(?=[\s,]|$)/)?.[0] ?? '')) {
       counts.comma += 1;
       replacement = ', ';

@@ -445,18 +445,31 @@ const ASIDE_TONES: Record<string, string> = {
   danger: 'risk',
 };
 
+type FenceLine = 'open' | 'code' | 'close' | 'prose';
+
+/**
+ * Classifies each line of a text, in order. As CommonMark defines, a closing fence carries
+ * no info string, so "```yaml" inside an open fence is code.
+ */
+function fenceTracker(): (line: string) => FenceLine {
+  let fence: string | null = null;
+  return line => {
+    const [, marker, info] = line.match(/^\s*(```+|~~~+)(.*)/) ?? [];
+    if (fence === null) {
+      if (marker === undefined) return 'prose';
+      fence = marker;
+      return 'open';
+    }
+    if (!marker?.startsWith(fence) || info.trim() !== '') return 'code';
+    fence = null;
+    return 'close';
+  };
+}
+
 /** Applies `edit` to each line outside fenced code. */
 function outsideFences(lines: string[], edit: (line: string) => string): string[] {
-  let fence: string | null = null;
-  return lines.map(line => {
-    const marker = line.match(/^\s*(```+|~~~+)/)?.[1];
-    if (marker) {
-      if (fence === null) fence = marker;
-      else if (marker.startsWith(fence)) fence = null;
-      return line;
-    }
-    return fence === null ? edit(line) : line;
-  });
+  const fenceLine = fenceTracker();
+  return lines.map(line => (fenceLine(line) === 'prose' ? edit(line) : line));
 }
 
 /**
@@ -466,7 +479,8 @@ function outsideFences(lines: string[], edit: (line: string) => string): string[
  * beneath the page's site URL, as the browser does.
  */
 export function rewriteLinks(line: string, page: Page, siteTargets: Map<string, string>): string {
-  return line.replace(/\]\(([^)\s]+)\)/g, (whole, href: string) => {
+  const link = /\]\(([^)\s]+)(\s+(?:"[^"]*"|'[^']*'))?\)/g;
+  return line.replace(link, (whole, href: string, title = '') => {
     if (/^(?:[a-z]+:|#|\/\/)/i.test(href)) return whole;
     const sourceFile = !href.startsWith('/') && /\.mdx?(?:#|$)/.test(href);
     const base = sourceFile
@@ -477,8 +491,8 @@ export function rewriteLinks(line: string, page: Page, siteTargets: Map<string, 
       ? sitePath(decodeURIComponent(url.pathname.slice(1)))
       : url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.(md|mdx)$/, '');
     const target = siteTargets.get(path);
-    if (target === undefined) return `](${UPSTREAM_SITE}${url.pathname}${url.hash})`;
-    return `](/${DOCS_DIR}/${target}.md${url.hash})`;
+    if (target === undefined) return `](${UPSTREAM_SITE}${url.pathname}${url.hash}${title})`;
+    return `](/${DOCS_DIR}/${target}.md${url.hash}${title})`;
   });
 }
 
@@ -507,20 +521,13 @@ export function convertCards(lines: string[]): string[] {
  *     a list item its own paragraph with or without the indentation.
  */
 export function fitIndentation(lines: string[]): string[] {
-  let fence: { marker: string; indent: number } | null = null;
+  const fenceLine = fenceTracker();
+  let indent = 0;
   return lines.map(line => {
-    const marker = line.match(/^(\s*)(```+|~~~+)/);
-    if (fence === null && marker) {
-      fence = { marker: marker[2], indent: dedent(marker[1], Number.POSITIVE_INFINITY).columns };
-      return line.trimStart();
-    }
-    if (fence !== null) {
-      if (marker?.[2].startsWith(fence.marker)) {
-        fence = null;
-        return line.trimStart();
-      }
-      return dedent(line, fence.indent).line;
-    }
+    const kind = fenceLine(line);
+    if (kind === 'code') return dedent(line, indent).line;
+    if (kind === 'open') indent = dedent(line, Number.POSITIVE_INFINITY).columns;
+    if (kind !== 'prose') return line.trimStart();
     return /^\s*(?:[-*+]|\d+\.)\s/.test(line) ? line : line.trimStart();
   });
 }
@@ -559,28 +566,18 @@ function isPlainParagraph(lines: string[]): boolean {
 
 function convertAsides(lines: string[]): string[] {
   const out: string[] = [];
-  let fence: string | null = null;
+  const fenceLine = fenceTracker();
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    const marker = line.match(/^\s*(```+|~~~+)/)?.[1];
-    if (marker) {
-      if (fence === null) fence = marker;
-      else if (marker.startsWith(fence)) fence = null;
-    }
-    const open = fence === null ? line.match(/^:::(\w+)(?:\[(.*)\])?\s*$/) : null;
+    const open = fenceLine(line) === 'prose' ? line.match(/^:::(\w+)(?:\[(.*)\])?\s*$/) : null;
     if (!open || !(open[1] in ASIDE_TONES)) {
       out.push(line);
       continue;
     }
     const body: string[] = [];
-    let inner: string | null = null;
+    const bodyFenceLine = fenceTracker();
     for (i += 1; i < lines.length; i++) {
-      const bodyMarker = lines[i].match(/^\s*(```+|~~~+)/)?.[1];
-      if (bodyMarker) {
-        if (inner === null) inner = bodyMarker;
-        else if (bodyMarker.startsWith(inner)) inner = null;
-      }
-      if (inner === null && /^:::\s*$/.test(lines[i])) break;
+      if (bodyFenceLine(lines[i]) === 'prose' && /^:::\s*$/.test(lines[i])) break;
       body.push(lines[i]);
     }
     while (body.length > 0 && body[0].trim() === '') body.shift();
@@ -635,15 +632,9 @@ function replaceProseDashes(lines: string[], counts: Record<EmDashRule, number>)
     if (unit.length > 0) out.push(...noEmDash(unit.join('\n'), counts).split('\n'));
     unit = [];
   };
-  let fence: string | null = null;
+  const fenceLine = fenceTracker();
   for (const line of lines) {
-    const marker = line.match(/^\s*(```+|~~~+)/)?.[1];
-    if (marker) {
-      flush();
-      if (fence === null) fence = marker;
-      else if (marker.startsWith(fence)) fence = null;
-      out.push(line);
-    } else if (fence !== null || line.trim() === '') {
+    if (fenceLine(line) !== 'prose' || line.trim() === '') {
       flush();
       out.push(line);
     } else if (/^\s*(#|<)/.test(line)) {
@@ -665,15 +656,10 @@ function convertTables(
   counts: Record<EmDashRule, number>
 ): string[] {
   const out: string[] = [];
-  let fence: string | null = null;
+  const fenceLine = fenceTracker();
   for (let i = 0; i < lines.length; i++) {
-    const marker = lines[i].match(/^\s*(```+|~~~+)/)?.[1];
-    if (marker) {
-      if (fence === null) fence = marker;
-      else if (marker.startsWith(fence)) fence = null;
-    }
     const isTable =
-      fence === null &&
+      fenceLine(lines[i]) === 'prose' &&
       lines[i].startsWith('|') &&
       /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/.test(lines[i + 1] ?? '');
     if (!isTable) {

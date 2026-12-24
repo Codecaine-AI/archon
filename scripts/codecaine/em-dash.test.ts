@@ -128,6 +128,12 @@ describe('replaceEmDashes', () => {
     });
   }
 
+  test('a pair inside the brackets of another pair keeps the parentheses balanced', () => {
+    expect(replaceEmDashes('X \u2014 a (b \u2014 c \u2014 d) e \u2014 Y.').text).toBe(
+      'X (a (b (c) d) e) Y.'
+    );
+  });
+
   test('leaves no em dash outside inline code', () => {
     for (const { input } of cases) {
       const prose = replaceEmDashes(input).text.replace(/`[^`]*`/g, '');

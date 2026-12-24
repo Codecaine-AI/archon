@@ -51,6 +51,11 @@ describe('fitIndentation', () => {
     ]);
   });
 
+  test('a fence line with an info string does not close the open fence', () => {
+    const lines = ['```markdown', '```yaml', 'a:', '  b: 1', '```'];
+    expect(fitIndentation(lines)).toEqual(lines);
+  });
+
   test('removes the indentation of other lines, such as a card body', () => {
     const cards = convertCards([
       '<CardGrid>',
@@ -88,6 +93,12 @@ describe('rewriteLinks', () => {
   test('resolves a site path beneath the page URL', () => {
     expect(rewriteLinks('[cli](../../reference/cli/)', page, siteTargets)).toBe(
       '[cli](/docs/10-system-design/10-reference/20-cli.md)'
+    );
+  });
+
+  test('rewrites a link with a title and keeps the title', () => {
+    expect(rewriteLinks('[cli](/reference/cli/ "CLI")', page, siteTargets)).toBe(
+      '[cli](/docs/10-system-design/10-reference/20-cli.md "CLI")'
     );
   });
 });
