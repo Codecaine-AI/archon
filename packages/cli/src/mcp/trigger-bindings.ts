@@ -108,7 +108,9 @@ async function withBindingLock<T>(
     if (remaining <= 0) throw busyError(bindingId, ' in this server');
     return await withFileStoreLock(root, operation, remaining);
   } catch (error) {
-    if (!(error instanceof FileStoreLockHeldError)) throw error;
+    // The operation can fail on another lock, such as the workflow store's own.
+    if (!(error instanceof FileStoreLockHeldError) || error.path !== join(root, 'lock'))
+      throw error;
     const owner = error.owner ? ` (process ${String(error.owner.pid)} on ${error.owner.host})` : '';
     const busy = busyError(bindingId, owner, error);
     busy.message += ` If no Archon process holds it, remove ${error.path}.`;
