@@ -101,14 +101,20 @@ async function withBindingLock<T>(
   void tail.then(() => {
     if (bindingQueues.get(root) === tail) bindingQueues.delete(root);
   });
+  let acquired = false;
   try {
     if (!(await settlesBefore(previous, deadline))) throw busyError(bindingId, ' in this server');
     await mkdir(root, { recursive: true, mode: 0o700 });
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw busyError(bindingId, ' in this server');
-    return await withFileStoreLock(root, operation, remaining);
+    const run = (): Promise<T> => {
+      acquired = true;
+      return operation();
+    };
+    return await withFileStoreLock(root, run, remaining);
   } catch (error) {
-    if (!(error instanceof FileStoreLockHeldError)) throw error;
+    // Once the operation runs, a held lock is another one, such as the workflow store's own.
+    if (acquired || !(error instanceof FileStoreLockHeldError)) throw error;
     const owner = error.owner ? ` (process ${String(error.owner.pid)} on ${error.owner.host})` : '';
     const busy = busyError(bindingId, owner, error);
     busy.message += ` If no Archon process holds it, remove ${error.path}.`;

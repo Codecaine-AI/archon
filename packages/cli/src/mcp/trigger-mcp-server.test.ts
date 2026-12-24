@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import {
+  appendFile,
   chmod,
   mkdir,
   mkdtemp,
@@ -18,6 +19,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { trackTempRoots } from '@archon/paths/test-utils';
 import { createFileWorkflowHost } from '@archon/core/workflows/file-host';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
+import { FileStoreLockHeldError } from '@archon/workflows/file-store';
 import { setPlatformPolicies } from '@archon/core/platforms/registry';
 import { defaultPlatformPolicies } from '@archon/adapters/platform-policies';
 import { createTriggerMcpServer } from './trigger-mcp-server';
@@ -515,6 +517,36 @@ describe('redaction of successful results', () => {
   });
 });
 
+describe('the log tail of get_run', () => {
+  test('a last line longer than the limit gives a reason, not an empty text', async () => {
+    const run = await fixture.host.deps.store.createWorkflowRun({
+      workflow_name: 'bash-only',
+      user_message: 'go',
+      codebase_id: await registerProject(),
+      working_path: fixture.project,
+    });
+    const { path } = (await callOk('get_run', { runId: run.id })).transcript;
+    if (!path) throw new Error('The run has no transcript path.');
+    await mkdir(join(path, '..'), { recursive: true });
+    await writeFile(path, `{"row":1}\n{"row":"${'x'.repeat(2000)}"}\n`);
+
+    const cut = await callOk('get_run', { runId: run.id, maxLogBytes: 1024 });
+    expect(cut.transcript).toMatchObject({
+      text: null,
+      reason: expect.stringContaining('maxLogBytes'),
+    });
+
+    // An unfinished line has no newline at all, so none of the window is a whole line.
+    await writeFile(path, `{"row":"${'x'.repeat(2000)}`);
+    const unfinished = await callOk('get_run', { runId: run.id, maxLogBytes: 1024 });
+    expect(unfinished.transcript).toMatchObject({ text: null });
+
+    await appendFile(path, '"}\n{"row":3}\n');
+    const tail = await callOk('get_run', { runId: run.id, maxLogBytes: 1024 });
+    expect(tail.transcript).toMatchObject({ text: '{"row":3}\n', truncated: true });
+  });
+});
+
 describe('a changed sourceInstanceId', () => {
   test('a failed removal of the old schedule writes nothing, and a retry leaves one schedule', async () => {
     await callOk('set_binding', { bindingId: 'refresh', document: binding() });
@@ -574,6 +606,36 @@ describe('the binding lock', () => {
     expect(result.text).toContain(`process ${String(process.ppid)}`);
     expect(await bindingFiles()).toEqual([]);
   }, 15_000);
+
+  test('a held lock under a symbolic link to the bindings folder is still a busy binding', async () => {
+    const folder = join(fixture.home, 'linked-triggers');
+    await mkdir(join(folder, '.locks', 'refresh'), { recursive: true });
+    await symlink(folder, fixture.bindingsDir);
+    await writeFile(
+      lockPath('refresh'),
+      JSON.stringify({ host: hostname(), pid: process.ppid, instance: crypto.randomUUID() })
+    );
+
+    const result = await call('set_binding', { bindingId: 'refresh', document: binding() });
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Binding 'refresh' is busy");
+  }, 15_000);
+
+  test('a lock of the workflow store is not reported as the binding lock', async () => {
+    await mkdir(fixture.bindingsDir, { recursive: true });
+    await writeFile(join(fixture.bindingsDir, 'refresh.json'), JSON.stringify(binding()));
+    const storeLock = join(fixture.home, 'store', 'lock');
+    fixture.host.deps.store.acceptStartReceipt = async () => {
+      throw new FileStoreLockHeldError(storeLock, null);
+    };
+
+    const result = await call('fire_binding', { bindingId: 'refresh' });
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain(storeLock);
+    expect(result.text).not.toContain('another set_binding, remove_binding or fire_binding');
+  });
 
   test('a lock whose owner process is gone is broken and the call proceeds', async () => {
     const exited = Bun.spawn([process.execPath, '-e', '0']);

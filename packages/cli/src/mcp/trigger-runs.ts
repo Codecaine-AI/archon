@@ -63,7 +63,10 @@ type LogTail =
   | { path: string; text: string; truncated: boolean }
   | { path: string; text: null; reason: string };
 
-/** The last `maxBytes` of a log, from a line start. The tool result redacts it. */
+/**
+ * The last `maxBytes` of a log, from a line start: a cut line could hold part of a
+ * credential, which the redaction of the tool result would miss.
+ */
 async function readLogTail(path: string, maxBytes: number): Promise<LogTail> {
   let file;
   try {
@@ -79,10 +82,16 @@ async function readLogTail(path: string, maxBytes: number): Promise<LogTail> {
     const length = Math.min(size, maxBytes);
     const buffer = new Uint8Array(length);
     await file.read(buffer, 0, length, size - length);
-    let text = new TextDecoder().decode(buffer);
-    const truncated = length < size;
-    if (truncated) text = text.slice(text.indexOf('\n') + 1);
-    return { path, text, truncated };
+    const text = new TextDecoder().decode(buffer);
+    if (length === size) return { path, text, truncated: false };
+    const firstLineEnd = text.indexOf('\n');
+    if (firstLineEnd === -1 || firstLineEnd === text.length - 1)
+      return {
+        path,
+        text: null,
+        reason: `The last ${String(maxBytes)} bytes hold no text after a line end. Pass a larger maxLogBytes.`,
+      };
+    return { path, text: text.slice(firstLineEnd + 1), truncated: true };
   } finally {
     await file.close();
   }

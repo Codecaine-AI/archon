@@ -70,7 +70,7 @@ function LastRun({ run }: { run: ValidScheduledJob['lastRun'] }): ReactElement {
       <span className="font-mono text-[12px] tabular-nums text-text-secondary">
         {formatLocalTime(run.startedAt)}
         <span className="ml-2 whitespace-nowrap text-text-tertiary">
-          {run.completedAt === null ? `running ${duration}` : duration}
+          {run.status === 'running' ? `running ${duration}` : duration}
         </span>
       </span>
     </span>
@@ -79,6 +79,14 @@ function LastRun({ run }: { run: ValidScheduledJob['lastRun'] }): ReactElement {
 
 const INTERVAL_ESTIMATE =
   'An estimate. It counts from the start of the last run, and launchd counts from the load of the job.';
+
+/** Why a job has no next run time, by its state. */
+const NO_NEXT_RUN: Record<ScheduledJobState, string | undefined> = {
+  scheduled: 'Interval jobs count from their last run.',
+  'no schedule': 'No LaunchAgent fires this job.',
+  unknown: 'The server could not check for a LaunchAgent.',
+  invalid: undefined,
+};
 
 function NextRun({ job }: { job: ValidScheduledJob }): ReactElement {
   if (job.nextFireAt !== null) {
@@ -98,9 +106,7 @@ function NextRun({ job }: { job: ValidScheduledJob }): ReactElement {
       </span>
     );
   }
-  const reason = job.scheduleInstalled
-    ? 'Interval jobs count from their last run.'
-    : 'No LaunchAgent fires this job.';
+  const reason = NO_NEXT_RUN[scheduledJobState(job)];
   return (
     <span className="text-[12.5px] text-text-tertiary" title={reason}>
       —

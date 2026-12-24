@@ -138,6 +138,39 @@ describe('SchedulesPage', () => {
     expect(html).toContain('02:05');
   });
 
+  test.each([
+    ['running', true],
+    ['paused', false],
+    ['pending', false],
+  ] as const)('an unfinished %s run says running: %p', (status, saysRunning) => {
+    const html = renderPage(
+      list([
+        job({
+          lastRun: {
+            runId: 'run-1',
+            status,
+            outcome: null,
+            startedAt: '2026-11-18T04:00:00.000Z',
+            completedAt: null,
+          },
+        }),
+      ])
+    );
+
+    expect(html).toContain(`data-run-status="${status}"`);
+    expect(/>running \d/.test(html)).toBe(saysRunning);
+  });
+
+  test('only a job known to have no LaunchAgent says that none fires it', () => {
+    const none = 'No LaunchAgent fires this job.';
+    const unknown = renderPage(list([job({ scheduleInstalled: null, nextFireAt: null })]));
+    const absent = renderPage(list([job({ scheduleInstalled: false, nextFireAt: null })]));
+
+    expect(unknown).toContain('data-job-state="unknown"');
+    expect(unknown).not.toContain(none);
+    expect(absent).toContain(none);
+  });
+
   test('a job without a LaunchAgent and an invalid file get their own pills', () => {
     const html = renderPage(
       list([
