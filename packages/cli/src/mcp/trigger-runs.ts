@@ -57,8 +57,6 @@ export async function listRuns(context: TriggerToolContext, limit: number) {
   return await context.host.deps.store.listWorkflowRuns({ limit });
 }
 
-const DEFAULT_LOG_BYTES = 64 * 1024;
-
 type LogTail =
   | { path: string; text: string; truncated: boolean }
   | { path: string; text: null; reason: string };
@@ -115,11 +113,7 @@ async function executorLogPath(
 }
 
 /** One run: its row, node states, terminal record, transcript tail and executor log tail. */
-export async function getRun(
-  context: TriggerToolContext,
-  runId: string,
-  maxLogBytes = DEFAULT_LOG_BYTES
-) {
+export async function getRun(context: TriggerToolContext, runId: string, maxLogBytes: number) {
   const { host } = context;
   const run = await host.deps.store.getWorkflowRun(runId);
   if (!run) throw new Error(`Workflow run not found: ${runId}. Pass the full run id.`);
