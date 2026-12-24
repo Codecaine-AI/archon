@@ -95,12 +95,6 @@ describe('rewriteLinks', () => {
       '[cli](/docs/10-system-design/10-reference/20-cli.md)'
     );
   });
-
-  test('rewrites a link with a title and keeps the title', () => {
-    expect(rewriteLinks('[cli](/reference/cli/ "CLI")', page, siteTargets)).toBe(
-      '[cli](/docs/10-system-design/10-reference/20-cli.md "CLI")'
-    );
-  });
 });
 
 describe('collectFolder', () => {

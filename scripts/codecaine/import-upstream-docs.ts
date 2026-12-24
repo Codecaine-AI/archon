@@ -479,8 +479,7 @@ function outsideFences(lines: string[], edit: (line: string) => string): string[
  * beneath the page's site URL, as the browser does.
  */
 export function rewriteLinks(line: string, page: Page, siteTargets: Map<string, string>): string {
-  const link = /\]\(([^)\s]+)(\s+(?:"[^"]*"|'[^']*'))?\)/g;
-  return line.replace(link, (whole, href: string, title = '') => {
+  return line.replace(/\]\(([^)\s]+)\)/g, (whole, href: string) => {
     if (/^(?:[a-z]+:|#|\/\/)/i.test(href)) return whole;
     const sourceFile = !href.startsWith('/') && /\.mdx?(?:#|$)/.test(href);
     const base = sourceFile
@@ -491,8 +490,8 @@ export function rewriteLinks(line: string, page: Page, siteTargets: Map<string, 
       ? sitePath(decodeURIComponent(url.pathname.slice(1)))
       : url.pathname.replace(/^\/+|\/+$/g, '').replace(/\.(md|mdx)$/, '');
     const target = siteTargets.get(path);
-    if (target === undefined) return `](${UPSTREAM_SITE}${url.pathname}${url.hash}${title})`;
-    return `](/${DOCS_DIR}/${target}.md${url.hash}${title})`;
+    if (target === undefined) return `](${UPSTREAM_SITE}${url.pathname}${url.hash})`;
+    return `](/${DOCS_DIR}/${target}.md${url.hash})`;
   });
 }
 
