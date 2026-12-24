@@ -316,8 +316,9 @@ async function restorePreviousSchedule(
 
 /**
  * Replace the binding file with the prepared document. When the document names a new
- * LaunchAgent, the old one is removed first; the document is already on disk beside the
- * file, so only the final rename can fail after that removal.
+ * LaunchAgent, the old one is removed first: once the new document replaces the file,
+ * nothing records the old job, so a retry could not find it. The document is already on
+ * disk beside the file, so only the final rename can fail after that removal.
  */
 async function commitDocument(
   context: TriggerToolContext,
