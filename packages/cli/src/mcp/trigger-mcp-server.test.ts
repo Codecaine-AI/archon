@@ -536,7 +536,12 @@ describe('the log tail of get_run', () => {
       reason: expect.stringContaining('maxLogBytes'),
     });
 
-    await appendFile(path, '{"row":3}\n');
+    // An unfinished line has no newline at all, so none of the window is a whole line.
+    await writeFile(path, `{"row":"${'x'.repeat(2000)}`);
+    const unfinished = await callOk('get_run', { runId: run.id, maxLogBytes: 1024 });
+    expect(unfinished.transcript).toMatchObject({ text: null });
+
+    await appendFile(path, '"}\n{"row":3}\n');
     const tail = await callOk('get_run', { runId: run.id, maxLogBytes: 1024 });
     expect(tail.transcript).toMatchObject({ text: '{"row":3}\n', truncated: true });
   });
@@ -600,6 +605,21 @@ describe('the binding lock', () => {
     expect(result.text).toContain("Binding 'refresh' is busy");
     expect(result.text).toContain(`process ${String(process.ppid)}`);
     expect(await bindingFiles()).toEqual([]);
+  }, 15_000);
+
+  test('a held lock under a symbolic link to the bindings folder is still a busy binding', async () => {
+    const folder = join(fixture.home, 'linked-triggers');
+    await mkdir(join(folder, '.locks', 'refresh'), { recursive: true });
+    await symlink(folder, fixture.bindingsDir);
+    await writeFile(
+      lockPath('refresh'),
+      JSON.stringify({ host: hostname(), pid: process.ppid, instance: crypto.randomUUID() })
+    );
+
+    const result = await call('set_binding', { bindingId: 'refresh', document: binding() });
+
+    expect(result.isError).toBe(true);
+    expect(result.text).toContain("Binding 'refresh' is busy");
   }, 15_000);
 
   test('a lock of the workflow store is not reported as the binding lock', async () => {
