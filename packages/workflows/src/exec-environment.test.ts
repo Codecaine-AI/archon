@@ -178,7 +178,6 @@ describe('buildAiNodeEnvironment PACK_DIR', () => {
       buildAiNodeEnvironment(execution([]), undefined, undefined, undefined)
     );
     expect(env.PACK_DIR).toBe(intakePackRoot);
-    expect(env.PACK_DIR?.endsWith('/.archon/workflows/intake')).toBe(true);
   });
 
   test('an AI node outside a pack gets an empty PACK_DIR', async () => {

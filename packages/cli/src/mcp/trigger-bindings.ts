@@ -269,11 +269,6 @@ async function installedState(
 
 /**
  * A new `sourceInstanceId` names a different LaunchAgent, and the old one would keep
- * firing this file. It is removed before the document is replaced: once the new document
- * is on disk, nothing records the old job, so a retry could not find it.
- */
-/**
- * A new `sourceInstanceId` names a different LaunchAgent, and the old one would keep
  * firing this file. Returns the old job's plist, byte for byte, when there is a job to
  * replace, so a failed commit can put back exactly what was installed.
  */
@@ -321,8 +316,9 @@ async function restorePreviousSchedule(
 
 /**
  * Replace the binding file with the prepared document. When the document names a new
- * LaunchAgent, the old one is removed first; the document is already on disk beside the
- * file, so only the final rename can fail after that removal.
+ * LaunchAgent, the old one is removed first: once the new document replaces the file,
+ * nothing records the old job, so a retry could not find it. The document is already on
+ * disk beside the file, so only the final rename can fail after that removal.
  */
 async function commitDocument(
   context: TriggerToolContext,

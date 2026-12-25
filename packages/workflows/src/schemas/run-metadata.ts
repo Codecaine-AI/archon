@@ -287,8 +287,7 @@ export function startingThreadId(
 export function startingThreadMetadata(
   env: Record<string, string | undefined> = process.env
 ): Record<string, string> {
-  const threadId = startingThreadId(env);
-  return threadId === undefined ? {} : { [T3_THREAD_METADATA_KEY]: threadId };
+  return threadMetadata(startingThreadId(env));
 }
 
 /** The thread stamp for a run row, from a thread id another record carried. */
