@@ -176,8 +176,11 @@ describe('agent-kernel provider', () => {
     );
   });
 
-  test('a host cleans up on SIGTERM after a node loaded the package', async () => {
-    const host = `
+  // Windows ends the child at process.kill, so no handler runs there.
+  test.skipIf(process.platform === 'win32')(
+    'a host cleans up on SIGTERM after a node loaded the package',
+    async () => {
+      const host = `
       const { registerAgentKernelProvider } = await import(${JSON.stringify(join(import.meta.dir, 'index.ts'))});
       const { getAgentProvider } = await import(${JSON.stringify(join(import.meta.dir, '../../registry.ts'))});
       registerAgentKernelProvider();
@@ -187,11 +190,12 @@ describe('agent-kernel provider', () => {
       process.kill(process.pid, 'SIGTERM');
       await new Promise(() => setInterval(() => {}, 1000));
     `;
-    const child = Bun.spawn([process.execPath, '-e', host], {
-      env: { ...process.env, ARCHON_HOME: home },
-      stdout: 'pipe',
-    });
-    expect(await new Response(child.stdout).text()).toBe('result\nsettled\ncleaned up\n');
-    expect(await child.exited).toBe(3);
-  });
+      const child = Bun.spawn([process.execPath, '-e', host], {
+        env: { ...process.env, ARCHON_HOME: home },
+        stdout: 'pipe',
+      });
+      expect(await new Response(child.stdout).text()).toBe('result\nsettled\ncleaned up\n');
+      expect(await child.exited).toBe(3);
+    }
+  );
 });
