@@ -51,6 +51,11 @@ describe('fitIndentation', () => {
     ]);
   });
 
+  test('a fence line with an info string does not close the open fence', () => {
+    const lines = ['```markdown', '```yaml', 'a:', '  b: 1', '```'];
+    expect(fitIndentation(lines)).toEqual(lines);
+  });
+
   test('removes the indentation of other lines, such as a card body', () => {
     const cards = convertCards([
       '<CardGrid>',
