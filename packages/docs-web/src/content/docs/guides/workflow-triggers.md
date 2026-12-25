@@ -258,6 +258,16 @@ The server redacts every string in a tool result or a tool error before it sends
 
 A new `sourceInstanceId` names a new LaunchAgent, so `set_binding` removes the old one before it replaces the file. It writes the new document to a temporary file first, so only the final rename can fail after the removal. When the removal fails, nothing is written. When the rename fails, the old plist is put back byte for byte, with the `PATH` it was installed with, and the error says whether that worked.
 
+When the binding file is invalid or deleted, no document names the old LaunchAgent. `set_binding` then looks through the installed trigger LaunchAgents for the ones that fire this file, removes them, and lists each removed label under `changes`.
+
+`set_binding` removes or replaces a LaunchAgent only when its plist proves that it is this binding's own. In every other case it names the plist, refuses and changes nothing. The proof has 3 parts:
+
+- The label belongs to a binding and is the same as the plist's file name.
+- `ARCHON_HOME` is the one of this install.
+- The job runs `trigger fire --config` of Archon's own CLI with this binding file. A relative path counts from the job's own working folder. The path of Bun does not matter, so a Bun upgrade does not break the proof. A compiled `archon` binary counts only when it is the one that runs the server.
+
+A trigger plist that cannot be read, or that has any other form than Archon writes, is not proved. The error never shows what another job runs. Check the named plist yourself. If it is an old job of this binding, run `launchctl bootout gui/$(id -u) <plist>`, delete the plist, and call `set_binding` again.
+
 `fire_binding` and `remove_binding` act only on a plain file named `<bindingId>.json` whose document has that `bindingId`. They refuse a symbolic link and a document that names another binding. `remove_binding` removes the LaunchAgent first, and when `launchd` refuses, the file stays.
 
 `set_binding`, `remove_binding` and `fire_binding` hold one lock for each binding, `<bindings folder>/.locks/<bindingId>/lock`. Every server process on the Mac shares it. A refused call returns `Binding '<id>' is busy`, which names another call in the same server or the process ID and host of the lock's owner.
