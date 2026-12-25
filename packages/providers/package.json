@@ -241,6 +241,9 @@
       "src/community/agent-kernel/provider.test.ts"
     ],
     [
+      "src/community/agent-kernel/provider-lazy-load.test.ts"
+    ],
+    [
       "src/community/opencode/diagnostics.test.ts"
     ],
     [

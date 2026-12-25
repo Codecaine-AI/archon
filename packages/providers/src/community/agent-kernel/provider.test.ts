@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { AGENT_KERNEL_CAPABILITIES } from '@codecaine-ai/agent-kernel/archon-provider';
 import { runProviderConformance } from '@archon/provider-contract/conformance';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -165,13 +166,32 @@ describe('agent-kernel provider', () => {
     });
   });
 
-  test('registers with enforced structured output and a strict config parser', () => {
+  test('registers with the capabilities the package declares and a strict config parser', () => {
     registerAgentKernelProvider();
     const registration = getRegistration('agent-kernel');
-    expect(registration.capabilities.structuredOutput).toBe('enforced');
+    expect(registration.capabilities).toEqual(AGENT_KERNEL_CAPABILITIES);
     expect(registration.parseConfig(assistantConfig, 'install')).toEqual(assistantConfig);
     expect(() => registration.parseConfig({ ...assistantConfig, model: 'x' }, 'install')).toThrow(
       'unknown provider setting'
     );
+  });
+
+  test('a host cleans up on SIGTERM after a node loaded the package', async () => {
+    const host = `
+      const { registerAgentKernelProvider } = await import(${JSON.stringify(join(import.meta.dir, 'index.ts'))});
+      const { getAgentProvider } = await import(${JSON.stringify(join(import.meta.dir, '../../registry.ts'))});
+      registerAgentKernelProvider();
+      // The CLI's run owner and the server clean up in a once-handler, over several turns of the loop.
+      process.once('SIGTERM', () => setImmediate(() => { console.log('cleaned up'); process.exit(3); }));
+      for await (const chunk of getAgentProvider('agent-kernel').sendQuery('hi', '/')) console.log(chunk.type);
+      process.kill(process.pid, 'SIGTERM');
+      await new Promise(() => setInterval(() => {}, 1000));
+    `;
+    const child = Bun.spawn([process.execPath, '-e', host], {
+      env: { ...process.env, ARCHON_HOME: home },
+      stdout: 'pipe',
+    });
+    expect(await new Response(child.stdout).text()).toBe('result\nsettled\ncleaned up\n');
+    expect(await child.exited).toBe(3);
   });
 });
