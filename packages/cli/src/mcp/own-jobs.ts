@@ -4,8 +4,8 @@
  * its label, its ARCHON_HOME and the binding file it fires. No error here shows any of the
  * plist's content, because a job of another tool can hold a secret in its arguments.
  */
-import { readdir, readFile, realpath } from 'node:fs/promises';
-import { basename, dirname, join, resolve } from 'node:path';
+import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import {
   macosLaunchAgentsDirectory,
   macosTriggerJobLabel,
@@ -92,12 +92,25 @@ function parseJob(plist: string): ParsedJob | undefined {
   };
 }
 
-/** The path with its folder's links resolved, so one binding file has one spelling. */
-async function canonicalFile(path: string): Promise<string> {
+/**
+ * Resolve the parent, since the binding file itself can be gone. Bun's realpath and
+ * path.resolve both collapse link/.. before following the link. Resolve each directory
+ * before taking its parent, just as the job does after changing to WorkingDirectory.
+ */
+async function canonicalFile(file: string, workingDirectory = ''): Promise<string | undefined> {
+  if (!isAbsolute(file) && !isAbsolute(workingDirectory)) return undefined;
+  if (file.endsWith('/')) return undefined;
+  const path = isAbsolute(file) ? file : `${workingDirectory}${sep}${file}`;
   try {
-    return join(await realpath(dirname(path)), basename(path));
+    const { root, dir, base } = parse(path);
+    if (!(await stat(dir)).isDirectory()) return undefined;
+    let directory = root;
+    for (const part of dir.slice(root.length).split(sep)) {
+      directory = part === '..' ? dirname(await realpath(directory)) : join(directory, part);
+    }
+    return join(await realpath(directory), base);
   } catch {
-    return path;
+    return undefined;
   }
 }
 
@@ -133,7 +146,8 @@ async function isArchonCli(prefix: readonly string[], workingDirectory: string):
   if (prefix.length === 1)
     return cliProgramArguments().length === 1 && executable === process.execPath;
   if (prefix.length !== 2 || script === undefined || basename(executable) !== 'bun') return false;
-  return await isArchonScript(resolve(workingDirectory, script));
+  const file = await canonicalFile(script, workingDirectory);
+  return file !== undefined && (await isArchonScript(file));
 }
 
 /** What the lookup needs to know about the binding that set_binding is about to write. */
@@ -168,6 +182,48 @@ async function missingProof(
   return undefined;
 }
 
+/** A dangling link occupies the path too. The read below must refuse it. */
+async function jobFileExists(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    if (code === 'ENOENT') return false;
+    throw new UnprovedJobError(path, `it cannot be checked (${code ?? 'unknown error'})`);
+  }
+}
+
+function isJobFile(file: string): boolean {
+  return file.startsWith(MACOS_TRIGGER_JOB_LABEL_PREFIX) && file.endsWith(PLIST);
+}
+
+async function listedJobFiles(directory: string): Promise<string[]> {
+  try {
+    return (await readdir(directory)).filter(file => isJobFile(file.toLowerCase()));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+/** Probe the same paths install and remove use. Directory entries can differ in case. */
+async function jobFiles(directory: string, binding: BindingJobs): Promise<string[]> {
+  const files = new Set<string>();
+  for (const id of binding.ids) {
+    const file = `${macosTriggerJobLabel(id)}${PLIST}`;
+    if (await jobFileExists(join(directory, file))) files.add(file);
+  }
+  if (!binding.searchAll) return [...files];
+  for (const entry of await listedJobFiles(directory)) {
+    // Only the filesystem can say whether the lower-case schedule path exists.
+    const file = entry.toLowerCase();
+    if (entry === file || (await jobFileExists(join(directory, file)))) files.add(file);
+    else if (isJobFile(entry)) files.add(entry);
+  }
+  return [...files].sort();
+}
+
 /**
  * The installed jobs of one binding, each proved to be its own. Throws an `UnprovedJobError`
  * for a job that has one of the known labels or fires the binding file but lacks the proof,
@@ -178,19 +234,13 @@ export async function readOwnJobs(
   options?: NativeScheduleOptions
 ): Promise<OwnJob[]> {
   const directory = macosLaunchAgentsDirectory(options);
-  let files: string[];
-  try {
-    files = await readdir(directory);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
+  const files = await jobFiles(directory, binding);
+  if (files.length === 0) return [];
   const target = await canonicalFile(binding.configPath);
+  if (!target) throw new Error(`Cannot resolve the binding folder of ${binding.configPath}.`);
   const jobs: OwnJob[] = [];
-  for (const file of files.sort()) {
-    if (!file.startsWith(MACOS_TRIGGER_JOB_LABEL_PREFIX) || !file.endsWith(PLIST)) continue;
+  for (const file of files) {
     const id = file.slice(MACOS_TRIGGER_JOB_LABEL_PREFIX.length, -PLIST.length);
-    if (!binding.searchAll && !binding.ids.has(id)) continue;
     const path = join(directory, file);
     let plist: string;
     try {
@@ -203,7 +253,8 @@ export async function readOwnJobs(
     if (!job) throw new UnprovedJobError(path, 'it is not a plist in the form Archon writes');
     const firesFile = async (argument: string | undefined): Promise<boolean> =>
       argument !== undefined &&
-      (await canonicalFile(resolve(job.workingDirectory, argument))) === target;
+      basename(argument) === basename(target) &&
+      (await canonicalFile(argument, job.workingDirectory)) === target;
     if (!binding.ids.has(id)) {
       const matches = await Promise.all(job.command.map(firesFile));
       if (!matches.includes(true)) continue;

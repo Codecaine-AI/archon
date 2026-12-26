@@ -34,7 +34,7 @@ import {
   removeMacosNativeSchedule,
   restoreMacosNativeSchedulePlist,
 } from '../triggers/native-schedule';
-import { type OwnJob, readOwnJobs } from './own-jobs';
+import { type OwnJob, readOwnJobs, UnprovedJobError } from './own-jobs';
 
 export interface TriggerToolContext {
   host: WorkflowHost;
@@ -232,22 +232,25 @@ async function applySchedule(
 ): Promise<ScheduleAction> {
   const options = context.nativeSchedule;
   const wasInstalled = await scheduleInstalled(config, options);
+  const id = timerScheduleId(config);
   try {
     await installTimerSchedule(context.host, config, path, options);
     return wasInstalled ? 'unchanged' : 'installed';
   } catch (error) {
     if (!(error instanceof NativeScheduleConflictError)) throw error;
+    const jobs = await readOwnJobs(
+      {
+        configPath: resolve(path),
+        archonHome: getArchonHome(),
+        ids: new Set([id]),
+        searchAll: false,
+      },
+      options
+    );
+    if (!jobs.some(job => job.id === id))
+      throw new UnprovedJobError(error.path, 'the conflicting plist is no longer present');
   }
-  await readOwnJobs(
-    {
-      configPath: resolve(path),
-      archonHome: getArchonHome(),
-      ids: new Set([timerScheduleId(config)]),
-      searchAll: false,
-    },
-    options
-  );
-  await removeTimerSchedule(config, options);
+  await removeMacosNativeSchedule(id, options);
   await installTimerSchedule(context.host, config, path, options);
   return 'replaced';
 }

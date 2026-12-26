@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync } from 'node:fs';
 import {
   appendFile,
@@ -8,6 +8,7 @@ import {
   readdir,
   readFile,
   realpath,
+  rename,
   rm,
   stat,
   symlink,
@@ -24,6 +25,8 @@ import type { WorkflowHost } from '@archon/core/workflows/host-store';
 import { FileStoreLockHeldError } from '@archon/workflows/file-store';
 import { setPlatformPolicies } from '@archon/core/platforms/registry';
 import { defaultPlatformPolicies } from '@archon/adapters/platform-policies';
+import * as trigger from '../commands/trigger';
+import { NativeScheduleConflictError } from '../triggers/native-schedule';
 import { createTriggerMcpServer } from './trigger-mcp-server';
 import type { listBindings } from '@archon/core/workflows/timer-bindings';
 import type { removeBinding, setBinding } from './trigger-bindings';
@@ -1084,6 +1087,8 @@ describe('the job a set_binding replaces must be proved to be its own', () => {
 
   test("a Bun upgrade or another Archon checkout keeps a job the binding's own", async () => {
     const archon = await checkout('@archon/cli');
+    const link = join(archon, 'project-link');
+    await symlink(fixture.project, link);
     const commands: Record<string, Edit[]> = {
       'an older Bun': [[bun, '<string>/old/bun-1.0/bin/bun</string>']],
       'another Archon checkout': [[ownScript, `<string>${join(archon, 'src/cli.ts')}</string>`]],
@@ -1093,6 +1098,10 @@ describe('the job a set_binding replaces must be proved to be its own', () => {
       ],
       'a binding file named from the folder of the job': [
         [`<string>${bindingPath()}</string>`, '<string>../triggers/refresh.json</string>'],
+      ],
+      'a binding file above the physical working directory': [
+        [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+        [bindingPath(), '../triggers/refresh.json'],
       ],
     };
     for (const [why, edits] of Object.entries(commands)) {
@@ -1234,6 +1243,87 @@ describe('the job a set_binding replaces must be proved to be its own', () => {
 
     await expectRefusal(binding(), oldPlist, 'another file, same label');
     await expectRefusal(moved(), oldPlist, 'another file, new label');
+  });
+
+  test('a case-variant plist at a known path cannot evade the check before the write', async () => {
+    const name = await install('valid');
+    const variant = name.toUpperCase();
+    await editPlist(name, [[bun, `<string>/x/${SECRET_ARGUMENT}</string>`]]);
+    await rename(plistPath(name), plistPath(variant));
+    expect(await launchAgentFiles()).toEqual([variant]);
+    // On a case-sensitive volume the two names are distinct. The other file must stay.
+    if (!existsSync(plistPath(name))) {
+      await callOk('set_binding', { bindingId: 'refresh', document: binding() });
+      expect(await readFile(plistPath(variant), 'utf8')).toContain(SECRET_ARGUMENT);
+      return;
+    }
+
+    await expectRefusal(binding(), name, 'the new label');
+    await expectRefusal(moved(), name, 'the previous label');
+    await unlink(bindingPath());
+    await expectRefusal(binding(), name, 'the new label during recovery');
+    await expectRefusal(moved(), name, 'an old label found only by recovery');
+    expect(subcommands()).not.toContain('bootout');
+  });
+
+  test('a conflicting plist that disappears before proof does not authorize replacement', async () => {
+    const name = await install('valid');
+    fixture.launchctl.length = 0;
+    const installSchedule = spyOn(trigger, 'installTimerSchedule').mockImplementationOnce(
+      async () => {
+        await unlink(plistPath(name));
+        throw new NativeScheduleConflictError(plistPath(name));
+      }
+    );
+    try {
+      const result = await call('set_binding', { bindingId: 'refresh', document: binding() });
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('is not proved');
+      expect(result.text).toContain(plistPath(name));
+      expect(subcommands()).toEqual(['print']);
+      expect(await launchAgentFiles()).toEqual([]);
+    } finally {
+      installSchedule.mockRestore();
+    }
+  });
+
+  test('a symlinked working directory changes which binding a relative config fires', async () => {
+    const name = await install('deleted');
+    const link = join(fixture.home, 'link');
+    await symlink(join(fixture.project, '.archon'), link);
+    await mkdir(join(fixture.project, 'triggers'));
+    await writeFile(join(fixture.project, 'triggers', 'refresh.json'), 'another binding');
+    const config = '../triggers/refresh.json';
+    expect(resolve(link, config)).toBe(bindingPath());
+    expect(await readFile(`${link}/${config}`, 'utf8')).toBe('another binding');
+    await editPlist(name, [
+      [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+      [bindingPath(), config],
+    ]);
+    const saved = await readFile(plistPath(name), 'utf8');
+
+    await expectRefusal(binding(), name, 'the known label fires a different binding');
+    await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+
+    expect(subcommands()).not.toContain('bootout');
+    expect(await readFile(plistPath(name), 'utf8')).toBe(saved);
+    expect(loadedJobs()).toHaveLength(2);
+  });
+
+  test('a symlinked working directory cannot turn another script into the Archon CLI', async () => {
+    const name = await install('valid');
+    const archon = await checkout('@archon/cli');
+    const other = await checkout('@other/cli');
+    const link = join(archon, 'link');
+    await symlink(join(other, 'src'), link);
+    await editPlist(name, [
+      [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+      [ownScript, '<string>../src/cli.ts</string>'],
+    ]);
+
+    await expectRefusal(moved(), name, 'the physical parent holds another CLI');
+    expect(subcommands()).not.toContain('bootout');
   });
 
   test('a label that no binding can have is not proof', async () => {
