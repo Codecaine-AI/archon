@@ -11,13 +11,13 @@ import {
   macosTriggerJobLabel,
   MACOS_TRIGGER_JOB_LABEL_PREFIX,
 } from '@archon/core/workflows/timer-bindings';
+import { type PlistSnapshot, readPlistSnapshot } from '../triggers/launch-agent-file';
 import type { NativeScheduleOptions } from '../triggers/native-schedule';
 import { cliProgramArguments } from '../utils/cli-program-arguments';
 
-/** One installed job of the binding: its schedule id and its plist, byte for byte. */
-export interface OwnJob {
+/** The schedule id and the exact file that proved the binding owns this job. */
+export interface OwnJob extends PlistSnapshot {
   id: string;
-  plist: string;
 }
 
 /** An installed job that is not proved to be the binding's own. It must stay as it is. */
@@ -242,14 +242,14 @@ export async function readOwnJobs(
   for (const file of files) {
     const id = file.slice(MACOS_TRIGGER_JOB_LABEL_PREFIX.length, -PLIST.length);
     const path = join(directory, file);
-    let plist: string;
+    let snapshot: PlistSnapshot;
     try {
-      plist = await readFile(path, 'utf8');
+      snapshot = await readPlistSnapshot(path);
     } catch (error) {
       const { code } = error as NodeJS.ErrnoException;
       throw new UnprovedJobError(path, `it cannot be read (${code ?? 'unknown error'})`);
     }
-    const job = parseJob(plist);
+    const job = parseJob(snapshot.plist);
     if (!job) throw new UnprovedJobError(path, 'it is not a plist in the form Archon writes');
     const firesFile = async (argument: string | undefined): Promise<boolean> =>
       argument !== undefined &&
@@ -261,7 +261,7 @@ export async function readOwnJobs(
     }
     const missing = await missingProof(job, id, binding, firesFile);
     if (missing !== undefined) throw new UnprovedJobError(path, missing);
-    jobs.push({ id, plist });
+    jobs.push({ id, ...snapshot });
   }
   return jobs;
 }

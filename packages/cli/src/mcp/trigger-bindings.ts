@@ -34,6 +34,7 @@ import {
   removeMacosNativeSchedule,
   restoreMacosNativeSchedulePlist,
 } from '../triggers/native-schedule';
+import { assertPlistAbsent, UnloadedJobError } from '../triggers/launch-agent-file';
 import { type OwnJob, readOwnJobs, UnprovedJobError } from './own-jobs';
 
 export interface TriggerToolContext {
@@ -247,10 +248,11 @@ async function applySchedule(
       },
       options
     );
-    if (!jobs.some(job => job.id === id))
+    const conflict = jobs.find(job => job.id === id);
+    if (!conflict)
       throw new UnprovedJobError(error.path, 'the conflicting plist is no longer present');
+    await removeMacosNativeSchedule(conflict, options);
   }
-  await removeMacosNativeSchedule(id, options);
   await installTimerSchedule(context.host, config, path, options);
   return 'replaced';
 }
@@ -357,15 +359,16 @@ async function removeReplacedJobs(
 ): Promise<void> {
   for (const [index, job] of jobs.entries()) {
     try {
-      await removeMacosNativeSchedule(job.id, context.nativeSchedule);
+      await removeMacosNativeSchedule(job, context.nativeSchedule);
     } catch (error) {
       const name =
         before.kind === 'valid'
           ? `The schedule of the previous document (sourceInstanceId '${before.config.sourceInstanceId}')`
           : jobName(before, job);
-      const restored = await restoreJobs(context, before, jobs.slice(0, index));
+      const count = error instanceof UnloadedJobError ? index + 1 : index;
+      const restored = await restoreJobs(context, before, jobs.slice(0, count));
       throw new Error(
-        `${name} could not be removed, so nothing was written: ${errorText(error)}${restored && ` ${restored}`}`,
+        `${name} could not be removed cleanly, so nothing was written: ${errorText(error)}${restored && ` ${restored}`}`,
         { cause: error }
       );
     }
@@ -382,7 +385,7 @@ const UNWRITTEN_FILE: Record<ReadBinding['kind'], string> = {
  * Replace the binding file with the prepared document, and return the jobs it replaced.
  * They are proved before anything changes, and removed before the write: once the new
  * document replaces the file, nothing records them. The document is already on disk beside
- * the file, so only the final rename can fail after the removal, and then they go back.
+ * the file. A replacement at an earlier path or a failed rename triggers rollback.
  */
 async function commitDocument(
   context: TriggerToolContext,
@@ -398,6 +401,8 @@ async function commitDocument(
   try {
     await removeReplacedJobs(context, before, replaced);
     try {
+      // Another writer could have filled an earlier slot during a later bootout.
+      for (const job of replaced) await assertPlistAbsent(job.path);
       await prepared.commit();
     } catch (error) {
       if (replaced.length === 0) throw error;

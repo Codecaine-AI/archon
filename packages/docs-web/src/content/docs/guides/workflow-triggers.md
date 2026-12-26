@@ -256,17 +256,19 @@ The server redacts every string in a tool result or a tool error before it sends
 - A LaunchAgent whose plist stays the same stays loaded. A change to inputs alone does not fire `runAtLoad`.
 - When the install fails after the write, the tool error names the file on disk, what is installed, and the `launchctl` error.
 
-A new `sourceInstanceId` names a new LaunchAgent, so `set_binding` removes the old one before it replaces the file. It writes the new document to a temporary file first, so only the final rename can fail after the removal. When the removal fails, nothing is written. When the rename fails, the old plist is put back byte for byte, with the `PATH` it was installed with, and the error says whether that worked.
+A new `sourceInstanceId` names a new LaunchAgent. `set_binding` prepares the new document in a temporary file and removes the old jobs before replacing the binding file. If a removal or the final rename fails, the binding file stays unchanged. The tool tries to reload each job it unloaded from its exact saved plist, including the original `PATH`. The error reports which jobs it restored.
 
 When the binding file is invalid or deleted, no document names the old LaunchAgent. `set_binding` then looks through the installed trigger LaunchAgents for the ones that fire this file, removes them, and lists each removed label under `changes`.
 
-`set_binding` removes or replaces a LaunchAgent only when its plist proves that it is this binding's own. In every other case it names the plist, refuses and changes nothing. The proof has 3 parts:
+`set_binding` removes or replaces a LaunchAgent only when its plist proves that it is this binding's own. If the initial check fails, the tool names the plist and changes nothing. The proof has 3 parts:
 
 - The label belongs to a binding and is the same as the plist's file name.
 - `ARCHON_HOME` is the one of this install.
 - The job runs `trigger fire --config` of Archon's own CLI with this binding file. A relative path counts from the job's own working folder. The path of Bun does not matter, so a Bun upgrade does not break the proof. A compiled `archon` binary counts only when it is the one that runs the server.
 
-A trigger plist that cannot be read, or that has any other form than Archon writes, is not proved. The error never shows what another job runs. Check the named plist yourself. If it is an old job of this binding, run `launchctl bootout gui/$(id -u) <plist>`, delete the plist, and call `set_binding` again.
+Before each unload, the tool moves the checked plist into a private folder and checks its identity and contents again. It unloads the job by its verified label. If another writer replaces the plist, the tool stops and leaves the replacement in place. If the error names a saved file, compare both files before you retry. A schedule change under the same label happens after the binding write, so a failure at that point leaves the new document on disk.
+
+A symbolic link, a trigger plist that cannot be read, or a plist in any other form than Archon writes is not proved. The error never shows what another job runs. Check the named plist yourself. If it is an old job of this binding, run `launchctl bootout gui/$(id -u) <plist>`, delete the plist, and call `set_binding` again.
 
 `fire_binding` and `remove_binding` act only on a plain file named `<bindingId>.json` whose document has that `bindingId`. They refuse a symbolic link and a document that names another binding. `remove_binding` removes the LaunchAgent first, and when `launchd` refuses, the file stays.
 

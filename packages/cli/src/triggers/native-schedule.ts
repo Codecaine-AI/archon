@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { access, link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { access, link, lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
@@ -8,6 +8,12 @@ import {
   macosTriggerJobLabel as jobLabel,
 } from '@archon/core/workflows/timer-bindings';
 import { type TimerCalendar, timerCalendarSchema } from '@archon/workflows/schemas/resource-start';
+import {
+  assertSamePlist,
+  type PlistSnapshot,
+  removeMatchingPlist,
+  UnloadedJobError,
+} from './launch-agent-file';
 
 export interface NativeScheduleConfig {
   id: string;
@@ -179,36 +185,39 @@ export class NativeScheduleConflictError extends Error {
   }
 }
 
-function differentConfiguration(path: string): Error {
-  return new NativeScheduleConflictError(path);
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
-async function writeOwnedConfiguration(path: string, contents: string): Promise<boolean> {
-  try {
-    const existing = await readFile(path, 'utf8');
-    if (existing !== contents) {
-      throw differentConfiguration(path);
+async function writeOwnedConfiguration(
+  path: string,
+  contents: string,
+  existing: 'verify' | 'refuse'
+): Promise<PlistSnapshot | undefined> {
+  if (existing === 'verify') {
+    try {
+      if ((await readFile(path, 'utf8')) !== contents) throw new NativeScheduleConflictError(path);
+      return undefined;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
-    return false;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
   }
 
   const temporaryPath = `${path}.${crypto.randomUUID()}.tmp`;
   await writeFile(temporaryPath, contents, { encoding: 'utf8', flag: 'wx', mode: 0o600 });
   try {
+    const { dev, ino } = await lstat(temporaryPath, { bigint: true });
     await link(temporaryPath, path);
+    return { path, dev, ino, plist: contents };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-    const existing = await readFile(path, 'utf8');
-    if (existing !== contents) {
-      throw differentConfiguration(path);
-    }
-    return false;
+    if (existing === 'refuse')
+      throw new Error(`Another file now occupies ${path}. Left it in place.`, { cause: error });
+    if ((await readFile(path, 'utf8')) !== contents) throw new NativeScheduleConflictError(path);
+    return undefined;
   } finally {
     await unlink(temporaryPath).catch(() => undefined);
   }
-  return true;
 }
 
 export async function installMacosNativeSchedule(
@@ -216,29 +225,37 @@ export async function installMacosNativeSchedule(
   options: NativeScheduleOptions = {}
 ): Promise<string> {
   const rendered = renderMacosLaunchAgent(config);
-  return await installPlist(rendered.label, rendered.plist, resolveRuntime(options));
+  return await installPlist(rendered.label, rendered.plist, resolveRuntime(options), 'verify');
 }
 
-/** Write the job's plist when it is absent and bootstrap it; an identical plist is only checked. */
+/** Install checks an identical job. Rollback must never adopt another writer's file. */
 async function installPlist(
   label: string,
   plist: string,
-  runtime: ReturnType<typeof resolveRuntime>
+  runtime: ReturnType<typeof resolveRuntime>,
+  existing: 'verify' | 'refuse'
 ): Promise<string> {
   await mkdir(runtime.directory, { recursive: true, mode: 0o700 });
   const path = join(runtime.directory, `${label}.plist`);
-  const created = await writeOwnedConfiguration(path, plist);
+  const created = await writeOwnedConfiguration(path, plist, existing);
   if (!created) {
     await runtime.runCommand('/bin/launchctl', ['print', `${runtime.domain}/${label}`]);
     return path;
   }
 
+  await assertSamePlist(created);
   try {
     await runtime.runCommand('/bin/launchctl', ['bootstrap', runtime.domain, path]);
   } catch (error) {
-    await unlink(path).catch(() => undefined);
+    // A failed rollback bootstrap must not delete a file installed in the meantime.
+    try {
+      await removeMatchingPlist(created);
+    } catch (cleanupError) {
+      throw new Error(`${errorMessage(error)} ${errorMessage(cleanupError)}`, { cause: error });
+    }
     throw error;
   }
+  await assertSamePlist(created);
   return path;
 }
 
@@ -266,16 +283,31 @@ export async function restoreMacosNativeSchedulePlist(
   plist: string,
   options: NativeScheduleOptions = {}
 ): Promise<string> {
-  return await installPlist(jobLabel(id), plist, resolveRuntime(options));
+  return await installPlist(jobLabel(id), plist, resolveRuntime(options), 'refuse');
 }
 
 export async function removeMacosNativeSchedule(
-  id: string,
+  schedule: string | (PlistSnapshot & { id: string }),
   options: NativeScheduleOptions = {}
 ): Promise<boolean> {
-  const label = jobLabel(id);
+  const label = jobLabel(typeof schedule === 'string' ? schedule : schedule.id);
   const runtime = resolveRuntime(options);
   const path = join(runtime.directory, `${label}.plist`);
+  if (typeof schedule !== 'string') {
+    if (schedule.path !== path) throw new Error(`Wrong LaunchAgent path for ${label}`);
+    // A service target cannot be redirected by changing the plist while launchctl runs.
+    let unloaded = false;
+    try {
+      await removeMatchingPlist(schedule, async () => {
+        await runtime.runCommand('/bin/launchctl', ['bootout', `${runtime.domain}/${label}`]);
+        unloaded = true;
+      });
+    } catch (cause) {
+      if (unloaded) throw new UnloadedJobError(path, cause);
+      throw cause;
+    }
+    return true;
+  }
   try {
     await access(path, constants.F_OK);
   } catch (error) {
