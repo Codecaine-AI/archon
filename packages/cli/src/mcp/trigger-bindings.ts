@@ -5,13 +5,16 @@
  */
 import { randomUUID } from 'node:crypto';
 import { mkdir, rename, unlink, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { getArchonHome } from '@archon/paths';
 import type { WorkflowHost } from '@archon/core/workflows/host-store';
 import type { StartBindingInspection } from '@archon/workflows/resource-start-store';
 import { FileStoreLockHeldError, withFileStoreLock } from '@archon/workflows/file-store';
 import {
   bindingFilePath,
   macosNativeScheduleInstalled,
+  macosTriggerJobLabel,
+  type ReadBinding,
   readBinding,
   timerScheduleId,
   validateBindingDocument,
@@ -28,9 +31,11 @@ import {
   assertMacosLaunchdSession,
   NativeScheduleConflictError,
   type NativeScheduleOptions,
-  readMacosNativeSchedulePlist,
+  removeMacosNativeSchedule,
   restoreMacosNativeSchedulePlist,
 } from '../triggers/native-schedule';
+import { assertPlistAbsent, UnloadedJobError } from '../triggers/launch-agent-file';
+import { type OwnJob, readOwnJobs, UnprovedJobError } from './own-jobs';
 
 export interface TriggerToolContext {
   host: WorkflowHost;
@@ -218,7 +223,8 @@ type ScheduleAction = 'installed' | 'unchanged' | 'replaced';
 /**
  * Install the new document's LaunchAgent. An identical job stays loaded, so a change that
  * leaves the plist alone (inputs, workflow, resource) does not reload it or fire `runAtLoad`.
- * A job whose plist differs is removed and installed again.
+ * A job whose plist differs is removed and installed again, when it is still proved to be
+ * this binding's own.
  */
 async function applySchedule(
   context: TriggerToolContext,
@@ -227,13 +233,26 @@ async function applySchedule(
 ): Promise<ScheduleAction> {
   const options = context.nativeSchedule;
   const wasInstalled = await scheduleInstalled(config, options);
+  const id = timerScheduleId(config);
   try {
     await installTimerSchedule(context.host, config, path, options);
     return wasInstalled ? 'unchanged' : 'installed';
   } catch (error) {
     if (!(error instanceof NativeScheduleConflictError)) throw error;
+    const jobs = await readOwnJobs(
+      {
+        configPath: resolve(path),
+        archonHome: getArchonHome(),
+        ids: new Set([id]),
+        searchAll: false,
+      },
+      options
+    );
+    const conflict = jobs.find(job => job.id === id);
+    if (!conflict)
+      throw new UnprovedJobError(error.path, 'the conflicting plist is no longer present');
+    await removeMacosNativeSchedule(conflict, options);
   }
-  await removeTimerSchedule(config, options);
   await installTimerSchedule(context.host, config, path, options);
   return 'replaced';
 }
@@ -267,87 +286,140 @@ async function installedState(
   }
 }
 
-/**
- * A new `sourceInstanceId` names a different LaunchAgent, and the old one would keep
- * firing this file. Returns the old job's plist, byte for byte, when there is a job to
- * replace, so a failed commit can put back exactly what was installed.
- */
-async function readReplacedSchedule(
-  context: TriggerToolContext,
-  previous: TimerTriggerConfig | undefined,
-  config: TimerTriggerConfig
-): Promise<string | null> {
-  if (!previous || timerScheduleId(previous) === timerScheduleId(config)) return null;
-  return await readMacosNativeSchedulePlist(timerScheduleId(previous), context.nativeSchedule);
-}
-
 const errorText = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /**
- * The rename onto the binding file failed after the old job was removed. The previous
- * document is still on disk, so the old plist goes back byte for byte: it keeps the PATH
- * and program arguments of the shell that installed it. The error says whether it did.
+ * The installed jobs that the new document replaces: a new `sourceInstanceId` names a
+ * different LaunchAgent, and the old one would keep firing this file. A valid previous
+ * document names its job. Without one, every installed job that fires this file is an old
+ * one. The job with the new document's own label is proved here too, because
+ * `applySchedule` may replace it. Any of them without the proof refuses the whole call.
  */
-async function restorePreviousSchedule(
+async function readReplacedJobs(
   context: TriggerToolContext,
-  bindingId: string,
   path: string,
-  previous: TimerTriggerConfig,
-  plist: string,
-  commitError: unknown
-): Promise<BindingScheduleError> {
-  let installed: string;
+  before: ReadBinding,
+  config: TimerTriggerConfig
+): Promise<OwnJob[]> {
+  const newId = timerScheduleId(config);
+  const ids = new Set([newId]);
+  if (before.kind === 'valid') ids.add(timerScheduleId(before.config));
   try {
-    await restoreMacosNativeSchedulePlist(timerScheduleId(previous), plist, context.nativeSchedule);
-    installed = "The previous document's schedule is installed again, from its saved plist.";
+    const jobs = await readOwnJobs(
+      {
+        configPath: resolve(path),
+        archonHome: getArchonHome(),
+        ids,
+        searchAll: before.kind !== 'valid',
+      },
+      context.nativeSchedule
+    );
+    return jobs.filter(job => job.id !== newId);
   } catch (error) {
-    installed = `The previous document's schedule is NOT installed: ${errorText(error)}`;
+    throw new Error(`Binding file ${path}: nothing was changed. ${errorText(error)}`, {
+      cause: error,
+    });
   }
-  const message = errorText(commitError);
-  return new BindingScheduleError(`Binding file ${path} was not written: ${message} ${installed}`, {
-    bindingId,
-    file: path,
-    onDisk: 'The previous binding document, unchanged.',
-    installed,
-    error: message,
-  });
+}
+
+/** How a message names an old job: by its document when that is known, else by its label. */
+function jobName(before: ReadBinding, job: OwnJob): string {
+  return before.kind === 'valid'
+    ? "The previous document's schedule"
+    : `The old LaunchAgent ${macosTriggerJobLabel(job.id)}`;
 }
 
 /**
- * Replace the binding file with the prepared document. When the document names a new
- * LaunchAgent, the old one is removed first: once the new document replaces the file,
- * nothing records the old job, so a retry could not find it. The document is already on
- * disk beside the file, so only the final rename can fail after that removal.
+ * Put removed jobs back, each from its own plist byte for byte: it keeps the PATH and
+ * program arguments of the shell that installed it. The text says whether each one did.
+ */
+async function restoreJobs(
+  context: TriggerToolContext,
+  before: ReadBinding,
+  jobs: readonly OwnJob[]
+): Promise<string> {
+  const results: string[] = [];
+  for (const job of jobs) {
+    try {
+      await restoreMacosNativeSchedulePlist(job.id, job.plist, context.nativeSchedule);
+      results.push(`${jobName(before, job)} is installed again, from its saved plist.`);
+    } catch (error) {
+      results.push(`${jobName(before, job)} is NOT installed: ${errorText(error)}`);
+    }
+  }
+  return results.join(' ');
+}
+
+/** Remove every replaced job. When one stays, the ones already removed go back. */
+async function removeReplacedJobs(
+  context: TriggerToolContext,
+  before: ReadBinding,
+  jobs: readonly OwnJob[]
+): Promise<void> {
+  for (const [index, job] of jobs.entries()) {
+    try {
+      await removeMacosNativeSchedule(job, context.nativeSchedule);
+    } catch (error) {
+      const name =
+        before.kind === 'valid'
+          ? `The schedule of the previous document (sourceInstanceId '${before.config.sourceInstanceId}')`
+          : jobName(before, job);
+      const count = error instanceof UnloadedJobError ? index + 1 : index;
+      const restored = await restoreJobs(context, before, jobs.slice(0, count));
+      throw new Error(
+        `${name} could not be removed cleanly, so nothing was written: ${errorText(error)}${restored && ` ${restored}`}`,
+        { cause: error }
+      );
+    }
+  }
+}
+
+const UNWRITTEN_FILE: Record<ReadBinding['kind'], string> = {
+  valid: 'The previous binding document, unchanged.',
+  invalid: 'The previous invalid file, unchanged.',
+  missing: 'No binding file.',
+};
+
+/**
+ * Replace the binding file with the prepared document, and return the jobs it replaced.
+ * They are proved before anything changes, and removed before the write: once the new
+ * document replaces the file, nothing records them. The document is already on disk beside
+ * the file. A replacement at an earlier path or a failed rename triggers rollback.
  */
 async function commitDocument(
   context: TriggerToolContext,
   bindingId: string,
   path: string,
   document: unknown,
-  previous: TimerTriggerConfig | undefined,
+  before: ReadBinding,
   config: TimerTriggerConfig
-): Promise<void> {
+): Promise<OwnJob[]> {
+  const replaced = await readReplacedJobs(context, path, before, config);
   await mkdir(context.bindingsDir, { recursive: true, mode: 0o700 });
   const prepared = await prepareBindingFile(path, document);
   try {
-    const replacedPlist = await readReplacedSchedule(context, previous, config);
-    if (replacedPlist !== null && previous) {
-      try {
-        await removeTimerSchedule(previous, context.nativeSchedule);
-      } catch (error) {
-        throw new Error(
-          `The schedule of the previous document (sourceInstanceId '${previous.sourceInstanceId}') could not be removed, so nothing was written: ${errorText(error)}`,
-          { cause: error }
-        );
-      }
-    }
+    await removeReplacedJobs(context, before, replaced);
     try {
+      // Another writer could have filled an earlier slot during a later bootout.
+      for (const job of replaced) await assertPlistAbsent(job.path);
       await prepared.commit();
     } catch (error) {
-      if (replacedPlist === null || !previous) throw error;
-      throw await restorePreviousSchedule(context, bindingId, path, previous, replacedPlist, error);
+      if (replaced.length === 0) throw error;
+      const installed = await restoreJobs(context, before, replaced);
+      const message = errorText(error);
+      throw new BindingScheduleError(
+        `Binding file ${path} was not written: ${message} ${installed}`,
+        {
+          bindingId,
+          file: path,
+          onDisk: UNWRITTEN_FILE[before.kind],
+          installed,
+          error: message,
+        }
+      );
     }
+    return replaced;
   } finally {
     await prepared.discard();
   }
@@ -361,12 +433,14 @@ async function writeAndSchedule(
 ) {
   const path = bindingFilePath(context.bindingsDir, bindingId);
   const before = await readBinding(path, bindingId);
-  const previous = before.kind === 'valid' ? before.config : undefined;
-  await commitDocument(context, bindingId, path, document, previous, config);
+  const replaced = await commitDocument(context, bindingId, path, document, before, config);
   const changes =
     before.kind === 'valid'
       ? changedPaths(before.config, config)
-      : [before.kind === 'missing' ? '(new binding)' : '(replaced an invalid file)'];
+      : [
+          before.kind === 'missing' ? '(new binding)' : '(replaced an invalid file)',
+          ...replaced.map(job => `(removed the old LaunchAgent ${macosTriggerJobLabel(job.id)})`),
+        ];
   let schedule: ScheduleAction;
   try {
     schedule = await applySchedule(context, config, path);

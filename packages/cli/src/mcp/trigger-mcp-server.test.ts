@@ -1,19 +1,24 @@
-import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { afterEach, beforeEach, describe, expect, spyOn, test } from 'bun:test';
 import { existsSync } from 'node:fs';
+import * as fs from 'node:fs/promises';
 import {
   appendFile,
   chmod,
   mkdir,
   mkdtemp,
+  open,
   readdir,
   readFile,
   realpath,
+  rename,
+  rm,
   stat,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { trackTempRoots } from '@archon/paths/test-utils';
@@ -22,6 +27,8 @@ import type { WorkflowHost } from '@archon/core/workflows/host-store';
 import { FileStoreLockHeldError } from '@archon/workflows/file-store';
 import { setPlatformPolicies } from '@archon/core/platforms/registry';
 import { defaultPlatformPolicies } from '@archon/adapters/platform-policies';
+import * as trigger from '../commands/trigger';
+import { NativeScheduleConflictError } from '../triggers/native-schedule';
 import { createTriggerMcpServer } from './trigger-mcp-server';
 import type { listBindings } from '@archon/core/workflows/timer-bindings';
 import type { removeBinding, setBinding } from './trigger-bindings';
@@ -986,4 +993,681 @@ describe('the in-process queue after a caller gave up', () => {
     await callOk('set_binding', { bindingId: 'refresh', document: binding({ inputs: { d: 1 } }) });
     expect(Date.now() - next).toBeLessThan(1_000);
   }, 25_000);
+});
+
+describe('the job a set_binding replaces must be proved to be its own', () => {
+  const moved = () => binding({ sourceInstanceId: 'hub-refresh-moved' });
+  const bindingPath = (): string => join(fixture.bindingsDir, 'refresh.json');
+  const plistPath = (name: string): string => join(fixture.launchAgents, name);
+  const label = (name: string): string => name.slice(0, -'.plist'.length);
+  const service = (name: string): string => `gui/501/${label(name)}`;
+  const OTHER = `com.archon.trigger.${'0'.repeat(64)}.plist`;
+  const SECRET_ARGUMENT = 'other-tool-password-9317';
+  const bun = `<string>${process.execPath}</string>`;
+  const ownScript = `<string>${resolve(process.argv[1] ?? '')}</string>`;
+
+  type State = 'valid' | 'invalid' | 'deleted';
+  /** Installs the binding, then leaves its file valid, breaks it or deletes it. */
+  async function install(state: State): Promise<string> {
+    await callOk('set_binding', { bindingId: 'refresh', document: binding() });
+    const [name] = await launchAgentFiles();
+    if (!name) throw new Error('The first set_binding installed no LaunchAgent.');
+    if (state === 'invalid') await writeFile(bindingPath(), '{"version":1}');
+    if (state === 'deleted') await unlink(bindingPath());
+    return name;
+  }
+
+  type Edit = readonly [find: string, replace: string];
+  async function editPlist(from: string, edits: readonly Edit[], to = from): Promise<void> {
+    let text = await readFile(plistPath(from), 'utf8');
+    for (const [find, replace] of edits) {
+      expect(text).toContain(find);
+      text = text.replaceAll(find, () => replace);
+    }
+    await writeFile(plistPath(to), text.replaceAll(label(from), label(to)));
+  }
+
+  /** A checkout whose `packages/cli/src/cli.ts` belongs to the package `name`. */
+  async function checkout(name: string): Promise<string> {
+    const cli = join(fixture.home, `checkout-${name.replace(/\W/g, '')}`, 'packages', 'cli');
+    await mkdir(join(cli, 'src'), { recursive: true });
+    await writeFile(join(cli, 'src', 'cli.ts'), '');
+    await writeFile(
+      join(cli, 'package.json'),
+      JSON.stringify({ name, bin: { archon: './src/cli.ts' } })
+    );
+    return cli;
+  }
+
+  /** The jobs that the faked launchd holds, by the plist path each was loaded from. */
+  function loadedJobs(): string[] {
+    const loaded = new Set<string>();
+    for (const [command, target, path] of fixture.launchctl) {
+      if (command === 'bootstrap' && path) loaded.add(path);
+      if (command === 'bootout' && target)
+        loaded.delete(path ?? plistPath(`${target.slice(target.lastIndexOf('/') + 1)}.plist`));
+    }
+    return [...loaded];
+  }
+
+  /** What a refusal must leave alone: loaded jobs, plists and the files of the bindings folder. */
+  async function installState() {
+    const plists: Record<string, string> = {};
+    for (const name of await launchAgentFiles())
+      plists[name] = await readFile(plistPath(name), 'utf8').catch(() => '(cannot be read)');
+    const files = (await readdir(fixture.bindingsDir)).filter(name => name !== '.locks');
+    const document = await readFile(bindingPath(), 'utf8').catch(() => null);
+    return { loaded: loadedJobs(), plists, files, document };
+  }
+
+  /** The call refuses, names `plist`, shows nothing of its content, and changes nothing. */
+  async function expectRefusal(document: unknown, plist: string, why: string): Promise<void> {
+    const before = await installState();
+
+    const refused = await call('set_binding', { bindingId: 'refresh', document });
+
+    expect(refused.isError, why).toBe(true);
+    expect(refused.text, why).toContain(plistPath(plist));
+    expect(refused.text, why).toContain('nothing was changed');
+    expect(refused.text, why).not.toContain(SECRET_ARGUMENT);
+    expect(await installState(), why).toEqual(before);
+  }
+
+  for (const state of ['invalid', 'deleted'] as const) {
+    test(`a new sourceInstanceId over a file that is ${state} removes the old LaunchAgent`, async () => {
+      const oldPlist = await install(state);
+
+      const written = await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+
+      const plists = await launchAgentFiles();
+      expect(plists).toHaveLength(1);
+      expect(plists[0]).not.toBe(oldPlist);
+      expect(loadedJobs()).toEqual([plistPath(plists[0]!)]);
+      expect(written.schedule).toBe('installed');
+      expect(written.changes).toContain(`(removed the old LaunchAgent ${label(oldPlist)})`);
+      expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(moved());
+    });
+  }
+
+  test("a Bun upgrade or another Archon checkout keeps a job the binding's own", async () => {
+    const archon = await checkout('@archon/cli');
+    const link = join(archon, 'project-link');
+    await symlink(fixture.project, link);
+    const commands: Record<string, Edit[]> = {
+      'an older Bun': [[bun, '<string>/old/bun-1.0/bin/bun</string>']],
+      'another Archon checkout': [[ownScript, `<string>${join(archon, 'src/cli.ts')}</string>`]],
+      'a script in the folder of the job': [
+        [ownScript, '<string>./src/cli.ts</string>'],
+        [`<string>${fixture.project}</string>`, `<string>${archon}</string>`],
+      ],
+      'a binding file named from the folder of the job': [
+        [`<string>${bindingPath()}</string>`, '<string>../triggers/refresh.json</string>'],
+      ],
+      'a binding file above the physical working directory': [
+        [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+        [bindingPath(), '../triggers/refresh.json'],
+      ],
+    };
+    for (const [why, edits] of Object.entries(commands)) {
+      for (const state of ['valid', 'invalid', 'deleted'] as const) {
+        for (const document of [binding(), moved()]) {
+          const oldPlist = await install(state);
+          const own = await readFile(plistPath(oldPlist), 'utf8');
+          await editPlist(oldPlist, edits);
+
+          await callOk('set_binding', { bindingId: 'refresh', document });
+
+          const plists = await launchAgentFiles();
+          expect(plists, why).toHaveLength(1);
+          expect(plists[0] === oldPlist, why).toBe(document.sourceInstanceId === 'hub-refresh');
+          if (plists[0] === oldPlist)
+            expect(await readFile(plistPath(oldPlist), 'utf8'), why).toBe(own);
+          await callOk('remove_binding', { bindingId: 'refresh' });
+        }
+      }
+    }
+  });
+
+  test('proves every plist form that Archon writes', async () => {
+    const schedule = {
+      calendar: [
+        { hour: 3, minute: 15, weekday: 1 },
+        { hour: 4, minute: 0 },
+      ],
+    };
+    const document = (sourceInstanceId: string) => {
+      const value = binding({ sourceInstanceId, schedule: { ...schedule, runAtLoad: true } });
+      value.binding.launch.cwd = `${fixture.project}/it's <a> & "b" &amp;`;
+      return value;
+    };
+    await callOk('set_binding', { bindingId: 'refresh', document: document('first') });
+    const [first = ''] = await launchAgentFiles();
+    // Archon wrote no PATH into the plist before it needed one.
+    const text = await readFile(plistPath(first), 'utf8');
+    const withoutPath = text.replace(/\s*<key>PATH<\/key>\s*<string>[^<]*<\/string>/, '');
+    expect(withoutPath).not.toContain('PATH');
+    await writeFile(plistPath(first), withoutPath);
+    await unlink(bindingPath());
+
+    await callOk('set_binding', { bindingId: 'refresh', document: document('second') });
+    await unlink(bindingPath());
+    await callOk('set_binding', { bindingId: 'refresh', document: document('third') });
+
+    expect(await launchAgentFiles()).toHaveLength(1);
+  });
+
+  test('an unproved job that takes the new label after the check is not replaced', async () => {
+    const oldPlist = await install('deleted');
+    await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+    const [newPlist = ''] = await launchAgentFiles();
+    const foreign = join(fixture.home, 'foreign');
+    await editPlist(newPlist, [[bun, `<string>/x/${SECRET_ARGUMENT}</string>`]], oldPlist);
+    await rename(plistPath(oldPlist), foreign);
+    fixture.launchctl.length = 0;
+    fixture.hooks.beforeLaunchctl = async args => {
+      if (args[0] !== 'bootout') return;
+      await rename(foreign, plistPath(oldPlist));
+    };
+
+    const failed = await call('set_binding', { bindingId: 'refresh', document: binding() });
+
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toContain('is not proved');
+    expect(failed.text).toContain('was written, but its schedule was not installed');
+    expect(failed.text).not.toContain(SECRET_ARGUMENT);
+    expect(await readFile(plistPath(oldPlist), 'utf8')).toContain(SECRET_ARGUMENT);
+    expect(fixture.launchctl).toEqual([
+      ['print', 'gui/501'],
+      ['bootout', service(newPlist)],
+    ]);
+  });
+
+  /** Each edit takes one part of the proof away from an installed plist. */
+  async function unprovedEdits(oldPlist: string): Promise<Record<string, Edit[]>> {
+    const other = await checkout('@other/cli');
+    const config = `<string>${bindingPath()}</string>`;
+    const home = `<string>${fixture.home}</string>`;
+    return {
+      'another label': [[`<string>${label(oldPlist)}</string>`, '<string>com.example.x</string>']],
+      'another Archon home': [[home, '<string>/Users/other/.archon</string>']],
+      'more arguments after the binding file': [
+        [config, `${config}<string>--password=${SECRET_ARGUMENT}</string>`],
+      ],
+      'another tool around the command': [
+        [bun, `<string>/usr/bin/logger</string><string>${SECRET_ARGUMENT}</string>${bun}`],
+      ],
+      'another program with the Archon script': [[bun, `<string>/x/${SECRET_ARGUMENT}</string>`]],
+      'a released binary, whose file has no proof': [
+        [ownScript, ''],
+        [bun, '<string>/usr/local/bin/archon-darwin-arm64</string>'],
+      ],
+      'the script of another repository': [
+        [ownScript, `<string>${join(other, 'src/cli.ts')}</string>`],
+      ],
+      // The server's own working folder holds Archon's src/cli.ts; the job's folder does not.
+      'a relative script that is Archon only from the folder of the server': [
+        [ownScript, '<string>src/cli.ts</string>'],
+        [`<string>${fixture.project}</string>`, `<string>${other}</string>`],
+      ],
+      'a script that is gone': [[ownScript, '<string>/gone/packages/cli/src/cli.ts</string>']],
+      'a Program key that replaces the arguments': [
+        ['<key>RunAtLoad</key>', `<key a="">Program</key>${home}<key>RunAtLoad</key>`],
+      ],
+      'a hidden home': [['<key>ARCHON_HOME</key>', `<!-- ${home} --><key>ARCHON_HOME</key>`]],
+      'a plist cut short': [['</plist>', '']],
+    };
+  }
+
+  for (const state of ['valid', 'invalid', 'deleted'] as const) {
+    test(`an old job without the full proof stays, over a file that is ${state}`, async () => {
+      const oldPlist = await install(state);
+      const own = await readFile(plistPath(oldPlist), 'utf8');
+      for (const [why, edits] of Object.entries(await unprovedEdits(oldPlist))) {
+        await writeFile(plistPath(oldPlist), own);
+        await editPlist(oldPlist, edits);
+        // Its own label is the label of the new document, or of the one before it.
+        await expectRefusal(binding(), oldPlist, `${why}, same label`);
+        await expectRefusal(moved(), oldPlist, `${why}, new label`);
+      }
+    });
+
+    test(`an old job whose plist cannot be read stays, over a file that is ${state}`, async () => {
+      const oldPlist = await install(state);
+      const break_: Record<string, () => Promise<void>> = {
+        'a binary plist': () => writeFile(plistPath(oldPlist), 'bplist00'),
+        'a folder': async () => void (await mkdir(plistPath(oldPlist))),
+        'a link to nothing': () => symlink('/gone/job.plist', plistPath(oldPlist)),
+      };
+      for (const [why, prepare] of Object.entries(break_)) {
+        await rm(plistPath(oldPlist), { recursive: true });
+        await prepare();
+        await expectRefusal(binding(), oldPlist, `${why}, same label`);
+        await expectRefusal(moved(), oldPlist, `${why}, new label`);
+      }
+    });
+  }
+
+  test('the own label on a job of another bindings folder is not replaced', async () => {
+    const oldPlist = await install('valid');
+    await editPlist(oldPlist, [[bindingPath(), '/other/triggers/refresh.json']]);
+
+    await expectRefusal(binding(), oldPlist, 'another file, same label');
+    await expectRefusal(moved(), oldPlist, 'another file, new label');
+  });
+
+  test('a case-variant plist at a known path cannot evade the check before the write', async () => {
+    const name = await install('valid');
+    const variant = name.toUpperCase();
+    await editPlist(name, [[bun, `<string>/x/${SECRET_ARGUMENT}</string>`]]);
+    await rename(plistPath(name), plistPath(variant));
+    expect(await launchAgentFiles()).toEqual([variant]);
+    // On a case-sensitive volume the two names are distinct. The other file must stay.
+    if (!existsSync(plistPath(name))) {
+      await callOk('set_binding', { bindingId: 'refresh', document: binding() });
+      expect(await readFile(plistPath(variant), 'utf8')).toContain(SECRET_ARGUMENT);
+      return;
+    }
+
+    await expectRefusal(binding(), name, 'the new label');
+    await expectRefusal(moved(), name, 'the previous label');
+    await unlink(bindingPath());
+    await expectRefusal(binding(), name, 'the new label during recovery');
+    await expectRefusal(moved(), name, 'an old label found only by recovery');
+    expect(subcommands()).not.toContain('bootout');
+  });
+
+  test('a conflicting plist that disappears before proof does not authorize replacement', async () => {
+    const name = await install('valid');
+    fixture.launchctl.length = 0;
+    const installSchedule = spyOn(trigger, 'installTimerSchedule').mockImplementationOnce(
+      async () => {
+        await unlink(plistPath(name));
+        throw new NativeScheduleConflictError(plistPath(name));
+      }
+    );
+    try {
+      const result = await call('set_binding', { bindingId: 'refresh', document: binding() });
+
+      expect(result.isError).toBe(true);
+      expect(result.text).toContain('is not proved');
+      expect(result.text).toContain(plistPath(name));
+      expect(subcommands()).toEqual(['print']);
+      expect(await launchAgentFiles()).toEqual([]);
+    } finally {
+      installSchedule.mockRestore();
+    }
+  });
+
+  test('a symlinked working directory changes which binding a relative config fires', async () => {
+    const name = await install('deleted');
+    const link = join(fixture.home, 'link');
+    await symlink(join(fixture.project, '.archon'), link);
+    await mkdir(join(fixture.project, 'triggers'));
+    await writeFile(join(fixture.project, 'triggers', 'refresh.json'), 'another binding');
+    const config = '../triggers/refresh.json';
+    expect(resolve(link, config)).toBe(bindingPath());
+    expect(await readFile(`${link}/${config}`, 'utf8')).toBe('another binding');
+    await editPlist(name, [
+      [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+      [bindingPath(), config],
+    ]);
+    const saved = await readFile(plistPath(name), 'utf8');
+
+    await expectRefusal(binding(), name, 'the known label fires a different binding');
+    await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+
+    expect(subcommands()).not.toContain('bootout');
+    expect(await readFile(plistPath(name), 'utf8')).toBe(saved);
+    expect(loadedJobs()).toHaveLength(2);
+  });
+
+  test('a symlinked working directory cannot turn another script into the Archon CLI', async () => {
+    const name = await install('valid');
+    const archon = await checkout('@archon/cli');
+    const other = await checkout('@other/cli');
+    const link = join(archon, 'link');
+    await symlink(join(other, 'src'), link);
+    await editPlist(name, [
+      [`<string>${fixture.project}</string>`, `<string>${link}</string>`],
+      [ownScript, '<string>../src/cli.ts</string>'],
+    ]);
+
+    await expectRefusal(moved(), name, 'the physical parent holds another CLI');
+    expect(subcommands()).not.toContain('bootout');
+  });
+
+  test('a label that no binding can have is not proof', async () => {
+    const oldPlist = await install('invalid');
+    await editPlist(oldPlist, [], 'com.archon.trigger.wake.plist');
+
+    await expectRefusal(moved(), 'com.archon.trigger.wake.plist', 'not a binding label');
+  });
+
+  test('jobs that do not fire this file stay, and do not stop the call', async () => {
+    const oldPlist = await install('deleted');
+    const kept: Record<string, Edit[]> = {
+      [OTHER]: [[bindingPath(), join(fixture.bindingsDir, 'other.json')]],
+      [OTHER.replace('00.', '01.')]: [[bindingPath(), `${bindingPath()}.bak`]],
+      [OTHER.replace('00.', '02.')]: [[bindingPath(), `/backup${bindingPath()}`]],
+    };
+    for (const [name, edits] of Object.entries(kept)) await editPlist(oldPlist, edits, name);
+    // Another tool's plist is never read.
+    await writeFile(plistPath('com.example.tool.plist'), 'bplist00');
+
+    await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+
+    const plists = await launchAgentFiles();
+    expect(plists).toEqual(
+      expect.arrayContaining([...Object.keys(kept), 'com.example.tool.plist'])
+    );
+    expect(plists).not.toContain(oldPlist);
+    expect(plists).toHaveLength(5);
+  });
+
+  test('two unchanged old jobs unload before the new schedule starts', async () => {
+    const first = await install('invalid');
+    const last = OTHER.replaceAll('0', 'f');
+    await editPlist(first, [], last);
+    fixture.launchctl.length = 0;
+
+    await callOk('set_binding', { bindingId: 'refresh', document: moved() });
+
+    const names = await launchAgentFiles();
+    expect(names).toHaveLength(1);
+    expect([first, last]).not.toContain(names[0]);
+    expect(fixture.launchctl).toEqual([
+      ['print', 'gui/501'],
+      ['bootout', service(first)],
+      ['bootout', service(last)],
+      ['bootstrap', 'gui/501', plistPath(names[0]!)],
+    ]);
+    expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(moved());
+  });
+
+  for (const change of ['foreign program', 'same bytes in a new file', 'missing file'] as const) {
+    test(`a later job changes during the first bootout: ${change}`, async () => {
+      const first = await install('invalid');
+      const last = OTHER.replaceAll('0', 'f');
+      await editPlist(first, [], last);
+      const before = await installState();
+      fixture.launchctl.length = 0;
+      let swapped = false;
+      fixture.hooks.beforeLaunchctl = async ([command]) => {
+        if (command !== 'bootout' || swapped) return;
+        if (change === 'foreign program')
+          await editPlist(last, [[bun, `<string>/foreign/${SECRET_ARGUMENT}</string>`]]);
+        else if (change === 'missing file') await unlink(plistPath(last));
+        else {
+          const copy = join(fixture.home, 'copy');
+          await writeFile(copy, before.plists[last]!);
+          await rename(copy, plistPath(last));
+        }
+        swapped = true;
+      };
+
+      const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+      expect(swapped).toBe(true);
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toContain(plistPath(last));
+      expect(refused.text).not.toContain(SECRET_ARGUMENT);
+      expect(fixture.launchctl).toEqual([
+        ['print', 'gui/501'],
+        ['bootout', service(first)],
+        ['bootstrap', 'gui/501', plistPath(first)],
+      ]);
+      const after = await installState();
+      expect(after.document).toBe(before.document);
+      expect(after.files).toEqual(before.files);
+      expect(after.plists[first]).toBe(before.plists[first]);
+      if (change === 'foreign program') expect(after.plists[last]).toContain(SECRET_ARGUMENT);
+      else if (change === 'missing file') expect(after.plists[last]).toBeUndefined();
+      else expect(after.plists[last]).toBe(before.plists[last]);
+    });
+  }
+
+  for (const sameLabel of [false, true]) {
+    test(`a replacement at the current path survives bootout (same label: ${sameLabel})`, async () => {
+      const name = await install('valid');
+      const replacement = join(fixture.home, 'replacement');
+      await writeFile(replacement, SECRET_ARGUMENT);
+      const document = sameLabel
+        ? binding({ schedule: { intervalSeconds: 73, runAtLoad: false } })
+        : moved();
+      fixture.launchctl.length = 0;
+      fixture.hooks.beforeLaunchctl = async ([command]) => {
+        if (command === 'bootout') await rename(replacement, plistPath(name));
+      };
+
+      const refused = await call('set_binding', { bindingId: 'refresh', document });
+
+      expect(existsSync(replacement)).toBe(false);
+      expect(refused.isError).toBe(true);
+      expect(refused.text).toContain(plistPath(name));
+      expect(refused.text).not.toContain(SECRET_ARGUMENT);
+      expect(await readFile(plistPath(name), 'utf8')).toBe(SECRET_ARGUMENT);
+      expect(await launchAgentFiles()).toEqual([name]);
+      expect(fixture.launchctl).toEqual([
+        ['print', 'gui/501'],
+        ['bootout', service(name)],
+      ]);
+      // A same-label conflict goes through applySchedule after the document was committed.
+      expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(
+        sameLabel ? document : binding()
+      );
+    });
+  }
+
+  for (const step of ['rename', 'unlink'] as const) {
+    test(`a swap at the final ${step} of the old plist cannot delete the replacement`, async () => {
+      const name = await install('valid');
+      const path = plistPath(name);
+      const replacement = join(fixture.home, 'replacement');
+      await writeFile(replacement, SECRET_ARGUMENT);
+      const realRename = fs.rename;
+      const realUnlink = fs.unlink;
+      fixture.launchctl.length = 0;
+      const spy =
+        step === 'rename'
+          ? spyOn(fs, 'rename').mockImplementation(async (source, dest) => {
+              if (source === path) await realRename(replacement, path);
+              return realRename(source, dest);
+            })
+          : spyOn(fs, 'unlink').mockImplementation(async victim => {
+              if (String(victim).startsWith(fixture.launchAgents) && existsSync(replacement))
+                await realRename(replacement, path);
+              return realUnlink(victim);
+            });
+      try {
+        const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+        expect(existsSync(replacement)).toBe(false);
+        expect(refused.isError).toBe(true);
+        expect(await readFile(path, 'utf8')).toBe(SECRET_ARGUMENT);
+        expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(binding());
+        expect(subcommands()).toEqual(step === 'rename' ? ['print'] : ['print', 'bootout']);
+        expect(await launchAgentFiles()).toEqual([name]);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  }
+
+  for (const kind of ['symlink', 'directory'] as const) {
+    test(`a ${kind} swapped in at rename stays at the original path`, async () => {
+      const name = await install('valid');
+      const path = plistPath(name);
+      const target = join(fixture.home, 'other.plist');
+      await writeFile(target, SECRET_ARGUMENT);
+      fixture.launchctl.length = 0;
+      const realRename = fs.rename;
+      const spy = spyOn(fs, 'rename').mockImplementation(async (source, dest) => {
+        if (source === path) {
+          await unlink(path);
+          if (kind === 'symlink') await symlink('../other.plist', path);
+          else await mkdir(path);
+        }
+        return realRename(source, dest);
+      });
+      try {
+        const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+        expect(refused.isError).toBe(true);
+        expect(subcommands()).toEqual(['print']);
+        if (kind === 'symlink') expect(await fs.readlink(path)).toBe('../other.plist');
+        else expect((await fs.lstat(path)).isDirectory()).toBe(true);
+        expect(await readFile(target, 'utf8')).toBe(SECRET_ARGUMENT);
+        expect(await launchAgentFiles()).toEqual([name]);
+        expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(binding());
+      } finally {
+        spy.mockRestore();
+      }
+    });
+  }
+
+  test('a write through an open plist handle during bootout survives cleanup', async () => {
+    const name = await install('valid');
+    const writer = await open(plistPath(name), 'r+');
+    try {
+      fixture.hooks.beforeLaunchctl = async ([command]) => {
+        if (command !== 'bootout') return;
+        await writer.truncate(0);
+        await writer.writeFile(SECRET_ARGUMENT);
+      };
+      const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+      expect(refused.isError).toBe(true);
+      expect(refused.text).not.toContain(SECRET_ARGUMENT);
+      expect(await readFile(plistPath(name), 'utf8')).toBe(SECRET_ARGUMENT);
+      expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(binding());
+    } finally {
+      await writer.close();
+    }
+  });
+
+  test('a failed bootout keeps both files when a replacement prevents restoration', async () => {
+    const name = await install('valid');
+    const original = await readFile(plistPath(name), 'utf8');
+    fixture.launchctl.length = 0;
+    fixture.hooks.beforeLaunchctl = async ([command]) => {
+      if (command !== 'bootout') return;
+      await writeFile(plistPath(name), SECRET_ARGUMENT, { flag: 'wx' });
+      throw new Error('bootout failed');
+    };
+
+    const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('bootout failed');
+    expect(refused.text).not.toContain(SECRET_ARGUMENT);
+    expect(await readFile(plistPath(name), 'utf8')).toBe(SECRET_ARGUMENT);
+    const [directory] = (await launchAgentFiles()).filter(file => file !== name);
+    const [saved] = await readdir(plistPath(directory!));
+    const recoveryPath = join(plistPath(directory!), saved!);
+    expect(refused.text).toContain(recoveryPath);
+    expect(await readFile(recoveryPath, 'utf8')).toBe(original);
+    expect(JSON.parse(await readFile(bindingPath(), 'utf8'))).toEqual(binding());
+    expect(subcommands()).toEqual(['print', 'bootout']);
+  });
+
+  test('a failed second bootout cannot adopt an identical replacement of the first job', async () => {
+    const first = await install('invalid');
+    const last = OTHER.replaceAll('0', 'f');
+    await editPlist(first, [], last);
+    const before = await installState();
+    fixture.launchctl.length = 0;
+    fixture.hooks.beforeLaunchctl = async ([command, target]) => {
+      if (command !== 'bootout' || target !== service(last)) return;
+      await writeFile(plistPath(first), before.plists[first]!, { flag: 'wx' });
+      throw new Error('second bootout failed');
+    };
+
+    const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('second bootout failed');
+    expect(refused.text).toContain(plistPath(first));
+    expect(refused.text).not.toContain('is installed again');
+    expect(subcommands()).toEqual(['print', 'bootout', 'bootout']);
+    const after = await installState();
+    expect(after.document).toBe(before.document);
+    expect(after.plists).toEqual(before.plists);
+  });
+
+  for (const phase of ['second bootout', 'failed rollback bootstrap'] as const) {
+    test(`a replacement of the first job during ${phase} survives rollback`, async () => {
+      const first = await install('invalid');
+      const last = OTHER.replaceAll('0', 'f');
+      await editPlist(first, [], last);
+      const before = await installState();
+      fixture.launchctl.length = 0;
+      let bootouts = 0;
+      fixture.hooks.beforeLaunchctl = async ([command]) => {
+        if (command === 'bootout' && ++bootouts === 2) {
+          if (phase === 'second bootout') await writeFile(plistPath(first), SECRET_ARGUMENT);
+          else throw new Error('second bootout failed');
+        }
+        if (command === 'bootstrap' && phase === 'failed rollback bootstrap') {
+          await writeFile(plistPath(first), SECRET_ARGUMENT);
+          throw new Error('rollback bootstrap failed');
+        }
+      };
+
+      const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+      expect(bootouts).toBe(2);
+      expect(refused.isError).toBe(true);
+      expect(refused.text).not.toContain(SECRET_ARGUMENT);
+      expect(refused.text).toContain(plistPath(first));
+      const after = await installState();
+      expect(after.document).toBe(before.document);
+      expect(after.plists).toEqual({ ...before.plists, [first]: SECRET_ARGUMENT });
+      expect(fixture.launchctl.filter(([cmd]) => cmd === 'bootstrap')).toEqual([
+        ['bootstrap', 'gui/501', plistPath(phase === 'second bootout' ? last : first)],
+      ]);
+    });
+  }
+
+  test('when the second of 2 old jobs does not unload, the first is loaded again', async () => {
+    const oldPlist = await install('invalid');
+    const last = OTHER.replaceAll('0', 'f');
+    await editPlist(oldPlist, [], last);
+    const before = await installState();
+    fixture.hooks.beforeLaunchctl = async args => {
+      if (args[0] === 'bootout' && args[1] === service(last)) throw new Error('bootout: 5');
+    };
+
+    const refused = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('nothing was written');
+    expect(refused.text).toContain('is installed again, from its saved plist');
+    const after = await installState();
+    expect({ ...after, loaded: [] }).toEqual({ ...before, loaded: [] });
+    expect(after.loaded).toContain(plistPath(oldPlist));
+  });
+
+  for (const state of ['invalid', 'deleted'] as const) {
+    test(`a failed write over a file that is ${state} puts the old job back`, async () => {
+      const oldPlist = await install(state);
+      const before = await installState();
+      fixture.hooks.beforeLaunchctl = async args => {
+        if (args[0] === 'bootout') await chmod(fixture.bindingsDir, 0o500);
+      };
+
+      const failed = await call('set_binding', { bindingId: 'refresh', document: moved() });
+
+      expect(failed.isError).toBe(true);
+      expect(JSON.parse(failed.text)).toMatchObject({
+        onDisk: state === 'invalid' ? 'The previous invalid file, unchanged.' : 'No binding file.',
+        installed: expect.stringContaining('is installed again, from its saved plist'),
+        error: expect.stringContaining('EACCES'),
+      });
+      await chmod(fixture.bindingsDir, 0o700);
+      const after = await installState();
+      expect(after.plists).toEqual(before.plists);
+      expect(after.loaded).toEqual([plistPath(oldPlist)]);
+      expect(after.document).toBe(before.document);
+    });
+  }
 });
